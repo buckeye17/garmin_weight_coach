@@ -19,7 +19,14 @@ from gwc.analysis.exercise import (
 from gwc.analysis.food_day import FoodDays
 from gwc.analysis.projection import project, simulate
 from gwc.analysis.snapshot import build_snapshot
-from gwc.analysis.tdee import adaptive_tdee, choose, fit_start, garmin_tdee, linear_slope
+from gwc.analysis.tdee import (
+    adaptive_tdee,
+    calibrated_tdee,
+    choose,
+    fit_start,
+    garmin_tdee,
+    linear_slope,
+)
 from gwc.analysis.trend import (
     COAST_DAYS,
     Weighin,
@@ -296,10 +303,108 @@ def test_choose():
     g = garmin_tdee([rec(0)])
     a_ready = adaptive_tdee(*_losing(21, 2500, -0.1), rho=7700)
     a_not = adaptive_tdee([], [], rho=7700)
-    assert choose("auto", g, a_ready) is a_ready
-    assert choose("auto", g, a_not) is g
-    assert choose("garmin", g, a_ready) is g
-    assert choose("adaptive", g, a_not) is g
+    c_ready = calibrated_tdee([rec(0)], [], 7700, g)
+    g_not = garmin_tdee([])
+    c_not = calibrated_tdee([], [], 7700, g_not)
+    assert choose("auto", g, a_ready, c_ready) is c_ready
+    assert choose("calibrated", g, a_ready, c_ready) is c_ready
+    assert choose("garmin", g, a_ready, c_ready) is g
+    assert choose("adaptive", g, a_ready, c_ready) is a_ready
+    assert choose("adaptive", g, a_not, c_ready) is g
+    # Without Garmin there's nothing to calibrate: auto falls back to the trend.
+    assert choose("auto", g_not, a_ready, c_not) is a_ready
+    assert choose("calibrated", g_not, a_ready, c_not) is g_not
+
+
+# --------------------------------------------------------------------------- calibrated burn
+
+
+def _burning(days: int, burn: float = 3300, intake: float = 2500, start: float = 120, **kw):
+    """Garmin says 3,000 but the weigh-ins say `burn`."""
+    records = [rec(i, kcal=intake, **kw) for i in range(days)]
+    weighins = [Weighin(day(i), start - (burn - intake) / 7700 * i, None) for i in range(days)]
+    return records, weighins
+
+
+def _calibrated(records, weighins, **kw):
+    ended = records[:-1]
+    return calibrated_tdee(ended, weighins, 7700, garmin_tdee(ended), **kw)
+
+
+def test_calibrated_burn_is_garmin_until_there_are_weigh_ins():
+    records, _ = _burning(30)
+    est = _calibrated(records, [])
+    assert est.ready and est.method == "calibrated" and est.label == "Calibrated"
+    assert est.kcal == 3000 and est.offset_kcal == 0 and est.weighins_used == 0
+    assert est.se == pytest.approx(300)  # the prior, Garmin's days being identical
+    assert "until there are weigh-ins" in est.note
+    assert not calibrated_tdee([], [], 7700, garmin_tdee([])).ready
+
+
+def test_calibrated_burn_learns_garmins_offset():
+    est = _calibrated(*_burning(60))
+    assert est.kcal == pytest.approx(3300, abs=25)
+    assert est.offset_kcal == pytest.approx(300, abs=25)
+    assert est.weighins_used == 60  # through this morning's
+    assert est.se < 150
+    assert est.note.startswith("Garmin's burn + ") and "60 weigh-ins since Oct 1" in est.note
+    # Garmin under-reading the other way.
+    assert _calibrated(*_burning(60, burn=2700)).offset_kcal == pytest.approx(-300, abs=25)
+    # Workouts entered in the app aren't in Garmin's totals: they're added, not learned.
+    est = _calibrated(*_burning(60, burn=3500, manual_exercise=200.0))
+    assert est.offset_kcal == pytest.approx(300, abs=25)
+    assert est.kcal == pytest.approx(3500, abs=25)
+
+
+def test_calibrated_burn_shrugs_off_noisy_weigh_ins_and_gaps():
+    records, weighins = _burning(60)
+    steady = _calibrated(records, weighins).kcal
+    trend = adaptive_tdee(records[:-1], weighins, 7700).kcal
+    # A salty dinner: 1.5 kg up two days ago, gone the next morning.
+    spiked = [
+        Weighin(w.day, w.weight_kg + (1.5 if w.day == day(57) else 0), None) for w in weighins
+    ]
+    assert abs(_calibrated(records, spiked).kcal - steady) < 50
+    # Whereas the trend-based burn, over 21 days, jumps.
+    assert abs(adaptive_tdee(records[:-1], spiked, 7700).kcal - trend) > 100
+    # A long weekend: 4 days unlogged and unweighed, eating well over.
+    gap = range(52, 56)
+    records = [
+        rec(i, kcal=4000 if i in gap else 2500, marked_incomplete=i in gap) for i in range(60)
+    ]
+    weighins = [
+        Weighin(w.day, w.weight_kg + (0.6 if w.day >= day(56) else 0), None)
+        for w in weighins
+        if (w.day - day(0)).days not in gap
+    ]
+    # Only a little: 6,000 kcal over the guess for unlogged days is still a surprise.
+    assert abs(_calibrated(records, weighins).kcal - steady) < 75
+
+
+def test_calibrated_burn_skips_water_weight_after_starting_to_log():
+    est = _calibrated(*_started_logging(50))
+    # Eating 2,500 and losing 0.1 kg/day: 3,270 burned, despite the 2 kg drop at first.
+    assert est.kcal == pytest.approx(3270, abs=40)
+    assert "since Oct 15" in est.note  # a week after logging started on day 7
+
+
+def test_calibrated_burn_steps_over_a_sick_spell():
+    """Sick on days 50–54: 2 kg of water off while eating little, then 1 kg, and the
+    last half kilo back over the next two days."""
+    records, weighins = _burning(60)
+    clean = _calibrated(records, weighins).kcal
+    dips = {50: -2, 51: -2, 52: -1, 53: -1, 54: -1, 55: -0.5, 56: -0.5}
+    sick = [
+        rec(i, kcal={50: 800, 51: 800}.get(i, 3500 if 52 <= i <= 54 else 2500), sick=50 <= i <= 54)
+        for i in range(60)
+    ]
+    dipped = [
+        Weighin(w.day, w.weight_kg + dips.get((w.day - day(0)).days, 0), None) for w in weighins
+    ]
+    assert abs(_calibrated(sick, dipped).kcal - clean) < 30
+    # Without the flags, the spell skews it.
+    plain = [DayRecord(**{**r.__dict__, "sick": False}) for r in sick]
+    assert abs(_calibrated(plain, dipped).kcal - clean) > 50
 
 
 # --------------------------------------------------------------------------- projection
@@ -490,7 +595,10 @@ def test_snapshot_end_to_end(db):
     assert snap.adaptive.ready
     # Losing 0.05 kg/day while eating 2,600 → burn ≈ 2,600 + 0.05 ρ.
     assert snap.adaptive.kcal == pytest.approx(2600 + 0.05 * snap.rho, rel=1e-6)
-    assert snap.chosen is snap.adaptive
+    # Garmin's 3,100 corrected toward the ~2,985 the weigh-ins imply.
+    assert snap.chosen is snap.calibrated
+    assert snap.calibrated.weighins_used > 0
+    assert 2950 < snap.calibrated.kcal < 3100
     assert not snap.body_fat_assumed
     assert snap.lean_kg == pytest.approx(snap.weight_kg * 0.7, rel=0.01)
 
@@ -580,7 +688,7 @@ def test_todays_workouts_raise_todays_targets(db):
         targets.set_goal(2.0)
     with session_scope() as s:
         snap = build_snapshot(s, NY, NOW)
-        avg = (600 - 2300 / 24) / 21  # one workout over the 21-day trend window
+        avg = (600 - 2300 / 24) / 7  # one workout over Garmin's 7 days the burn averages
         assert snap.chosen.exercise_kcal == pytest.approx(avg)
         before = targets.day_targets(s, NY, NOW, today, snap=snap)
         assert before.workout_kcal == 0 and before.values == before.base_values

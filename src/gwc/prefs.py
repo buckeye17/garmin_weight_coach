@@ -12,7 +12,7 @@ DEFAULTS: dict[str, Any] = {
     "food_day_fallback_hour": 9,
     # Analysis (milestone 4). Goal is stored in kg/month; None means no goal set.
     "goal.loss_kg_per_month": None,
-    "targets.tdee_method": "auto",  # auto | garmin | adaptive
+    "targets.tdee_method": "auto",  # auto | calibrated | garmin | adaptive
     "analysis.trend_alpha": 0.1,
     "analysis.kcal_per_kg_lost": 22.0,
     "analysis.max_weekly_loss_pct": 1.0,

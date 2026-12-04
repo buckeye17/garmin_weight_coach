@@ -84,7 +84,7 @@ def get_overview(_args: dict[str, Any]) -> dict[str, Any]:
             "steps_above_usual_kcal_per_day": _r(e.step_kcal, 0),
             "without_workouts_or_extra_steps_kcal_per_day": _r(e.base_kcal, 0),
         }
-        for e in (snap.garmin, snap.adaptive)
+        for e in (snap.calibrated, snap.garmin, snap.adaptive)
     }
     return {
         "today_food_day": snap.today.isoformat(),

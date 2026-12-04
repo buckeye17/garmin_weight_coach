@@ -95,7 +95,7 @@ def layout(**_kwargs):
     )
 
 
-SLOTS = {"target": 2, "garmin": 3, "adaptive": 4}
+SLOTS = {"target": 2, "garmin": 3, "calibrated": 4}
 
 
 def _figure(
@@ -215,7 +215,7 @@ def _table(projections: list[Projection], unit: WeightUnit):
 
 def _tdee_rows(snap: Snapshot) -> list:
     out = []
-    for est in (snap.garmin, snap.adaptive):
+    for est in (snap.calibrated, snap.garmin, snap.adaptive):
         badge = (
             dmc.Badge("Sets targets", size="xs", variant="light")
             if est is snap.chosen and est.ready

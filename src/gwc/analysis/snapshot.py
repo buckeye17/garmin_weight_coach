@@ -30,6 +30,7 @@ class Snapshot:
     rho: float | None
     garmin: tdee.TdeeEstimate
     adaptive: tdee.TdeeEstimate
+    calibrated: tdee.TdeeEstimate
     chosen: tdee.TdeeEstimate
     kcal_per_kg_lost: float
     # Days marked sick through today, for every day with a weigh-in.
@@ -75,7 +76,15 @@ def build_snapshot(s: Session, tz: ZoneInfo, now: datetime, history_days: int = 
     window = int(get_pref("analysis.adaptive_window_days", session=s))
     alpha = float(get_pref("analysis.trend_alpha", session=s))
     # Extra history so averages can reach back past recent sick days for ordinary ones.
-    span = max(tdee.adaptive_history_days(window), tdee.GARMIN_DAYS * 2, history_days) + 14
+    span = (
+        max(
+            tdee.adaptive_history_days(window),
+            tdee.GARMIN_DAYS * 2,
+            tdee.CAL_HISTORY_DAYS,
+            history_days,
+        )
+        + 14
+    )
     records = load_days(s, tz, today - timedelta(days=span), today)
 
     weighins = daily_weighins(s, tz)
@@ -95,6 +104,7 @@ def build_snapshot(s: Session, tz: ZoneInfo, now: datetime, history_days: int = 
         adaptive = tdee.TdeeEstimate("adaptive", None, None, False, "Calibrating: no weigh-ins.")
     else:
         adaptive = tdee.adaptive_tdee(ended, weighins, rho, window)
+    calibrated = tdee.calibrated_tdee(ended, weighins, rho, garmin, today in sick_days)
     method = get_pref("targets.tdee_method", session=s)
     return Snapshot(
         today=today,
@@ -107,7 +117,8 @@ def build_snapshot(s: Session, tz: ZoneInfo, now: datetime, history_days: int = 
         rho=rho,
         garmin=garmin,
         adaptive=adaptive,
-        chosen=tdee.choose(method, garmin, adaptive),
+        calibrated=calibrated,
+        chosen=tdee.choose(method, garmin, adaptive, calibrated),
         kcal_per_kg_lost=float(get_pref("analysis.kcal_per_kg_lost", session=s)),
         sick_days=sick_days,
     )

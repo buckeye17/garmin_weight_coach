@@ -11,19 +11,31 @@
   a week later, since the first days of a diet shed water and glycogen that
   would otherwise read as fat loss.
 
-Days marked sick are left out of both: illness swings appetite (down at first,
-often up while recovering), activity, resting burn and water weight, none of
-which says much about the weeks ahead. Garmin's average reaches back for 7
-ordinary days. The adaptive fit drops their intake and weigh-ins, and each
-stretch of them splits the weigh-ins into segments that share one slope but
-each get their own level, so the water dip, its rebound, and any real change
-while ill don't move the slope.
+- Calibrated: Garmin's burn plus a correction learned from your weigh-ins by a
+  Kalman filter. It tracks two unknowns day by day: your weight without water
+  noise, which moves by (intake − Garmin's total − correction) ÷ ρ, and the
+  correction itself, which starts at 0 ± CAL_PRIOR_SD (Garmin as the prior) and
+  may drift CAL_DRIFT_SD a day. Each weigh-in nudges both, in proportion to how
+  much more it says than the noise expected of it. Logged days are trusted to
+  ±CAL_INTAKE_CV and unlogged ones barely at all, so a gap in logging or
+  weigh-ins leaves the correction where it was instead of moving it. With no
+  weigh-ins yet it is simply Garmin's. Auto uses it.
 
-Both include whatever workouts you did. `exercise_kcal` is the average net
+Days marked sick are left out of the first two (the calibrated one skips their
+weigh-ins and lets the weight level jump after them; see `run_calibration`):
+illness swings appetite (down at first, often up while recovering), activity,
+resting burn and water weight, none of which says much about the weeks ahead.
+Garmin's average reaches back for 7 ordinary days. The adaptive fit drops their
+intake and weigh-ins, and each stretch of them splits the weigh-ins into
+segments that share one slope but each get their own level, so the water dip,
+its rebound, and any real change while ill don't move the slope.
+
+All three include whatever workouts you did. `exercise_kcal` is the average net
 workout burn over the same days, and `base_kcal` is the estimate without it:
 targets start from the base and add each day's own workouts (exercise.py).
 Garmin's totals don't include workouts entered in the app, so its average leaves
-them out; the adaptive one counts them, since your weight reflects them.
+them out; the adaptive and calibrated ones count them, since your weight
+reflects them.
 
 Steps likewise: `typical_step_kcal` is the median of Garmin's active kcal outside
 workouts on the same days, and `step_kcal` the average amount above it. The base
@@ -54,10 +66,27 @@ ADAPTIVE_SETTLE_DAYS = 7
 # Days with Garmin active kcal needed before steps are judged against "usual".
 MIN_STEP_DAYS = 3
 
+# Calibrated (Kalman filter). Ended food days it runs over; older ones are forgotten.
+CAL_HISTORY_DAYS = 120
+CAL_PRIOR_SD = 300.0  # kcal/day: how far Garmin may be off before any weigh-ins
+CAL_DRIFT_SD = 15.0  # kcal/day the correction may change per day
+CAL_WEIGHIN_SD = 0.6  # kg: water, salt and timing on an ordinary morning
+# Weigh-ins in the days after being sick, while water comes back, count for less.
+CAL_RECOVERY_WEIGHIN_SD = 1.0
+CAL_RECOVERY_DAYS = 3
+# Weight can jump this much (kg) after a sick spell or at a new start without
+# implying anything about burn: the water lost or regained.
+CAL_LEVEL_RESET_SD = 3.0
+CAL_INTAKE_CV = 0.12  # a logged day's intake is trusted to ±12%
+CAL_UNLOGGED_SD = 900.0  # kcal: a day not fully logged is a guess from recent ones
+CAL_GARMIN_DAY_SD = 150.0  # kcal: Garmin's day-to-day error beyond its steady offset
+CAL_NO_GARMIN_SD = 400.0  # kcal: a day without Garmin's final total
+CAL_RECENT_INTAKE_DAYS = 14  # complete days averaged to guess an unlogged one
+
 
 @dataclass(frozen=True)
 class TdeeEstimate:
-    method: str  # "garmin" | "adaptive"
+    method: str  # "garmin" | "adaptive" | "calibrated"
     kcal: float | None
     se: float | None
     ready: bool
@@ -69,6 +98,8 @@ class TdeeEstimate:
     exercise_kcal: float | None = None  # mean net workout kcal/day over the same days
     typical_step_kcal: float | None = None  # median active kcal/day outside workouts
     step_kcal: float | None = None  # mean active kcal/day above that
+    offset_kcal: float | None = None  # calibrated only: correction to Garmin's burn
+    weighins_used: int = 0  # calibrated only
 
     @property
     def base_kcal(self) -> float | None:
@@ -79,7 +110,10 @@ class TdeeEstimate:
 
     @property
     def label(self) -> str:
-        return "Garmin" if self.method == "garmin" else "Trend-based"
+        return LABELS[self.method]
+
+
+LABELS = {"garmin": "Garmin", "adaptive": "Trend-based", "calibrated": "Calibrated"}
 
 
 def _sd(values: list[float]) -> float:
@@ -98,9 +132,13 @@ def step_stats(days: list[DayRecord]) -> dict[str, float | None]:
     }
 
 
+def _garmin_days(ended: list[DayRecord], n: int = GARMIN_DAYS) -> list[DayRecord]:
+    return [d for d in ended if d.has_garmin and not d.sick][-n:]
+
+
 def garmin_tdee(ended: list[DayRecord], n: int = GARMIN_DAYS) -> TdeeEstimate:
     """`ended` is food days before today, oldest first."""
-    days = [d for d in ended if d.has_garmin and not d.sick][-n:]
+    days = _garmin_days(ended, n)
     if not days:
         return TdeeEstimate("garmin", None, None, False, "No Garmin daily totals yet.")
     totals = [d.garmin_total for d in days]
@@ -269,13 +307,159 @@ def adaptive_tdee(
     )
 
 
-def choose(method: str, garmin: TdeeEstimate, adaptive: TdeeEstimate) -> TdeeEstimate:
-    """The estimate that sets targets: `auto` prefers adaptive once it's calibrated."""
+@dataclass
+class CalibrationFilter:
+    """Kalman filter over [weight without water noise (kg), correction to Garmin (kcal/day)].
+
+    `p_*` are the covariances. The weight is unknown (None) until the first weigh-in.
+    """
+
+    weight: float | None = None
+    offset: float = 0.0
+    p_ww: float = 0.0
+    p_wo: float = 0.0
+    p_oo: float = CAL_PRIOR_SD**2
+
+    def weigh(self, kg: float, sd: float, reset: bool = False) -> None:
+        """A morning weigh-in. `reset` first lets the weight level jump (water)."""
+        if self.weight is None:
+            self.weight, self.p_ww, self.p_wo = kg, sd**2, 0.0
+            return
+        if reset:
+            self.p_ww += CAL_LEVEL_RESET_SD**2
+        s = self.p_ww + sd**2
+        k_w, k_o = self.p_ww / s, self.p_wo / s
+        err = kg - self.weight
+        self.weight += k_w * err
+        self.offset += k_o * err
+        self.p_oo -= k_o * self.p_wo
+        self.p_ww *= 1 - k_w
+        self.p_wo *= 1 - k_w
+
+    def eat(self, net_kcal: float, sd: float, rho: float) -> None:
+        """A day's intake minus Garmin's burn (`net_kcal`, ± `sd`), then a day's drift."""
+        if self.weight is None:
+            return
+        a = -1 / rho
+        self.weight += (net_kcal - self.offset) / rho
+        self.p_ww += 2 * a * self.p_wo + a * a * self.p_oo + (sd / rho) ** 2
+        self.p_wo += a * self.p_oo
+        self.p_oo += CAL_DRIFT_SD**2
+
+
+def run_calibration(
+    days: list[DayRecord],
+    weighins: list[Weighin],
+    rho: float,
+    garmin_kcal: float,
+    today_sick: bool = False,
+) -> tuple[CalibrationFilter, int, date | None]:
+    """The filter after `days` (consecutive ended food days, oldest first) and the next
+    morning's weigh-in, with how many weigh-ins it used and the first one's day.
+
+    It starts at the first logged day. The first week after logging starts (or resumes
+    after ADAPTIVE_BREAK_DAYS without it) sheds water and glycogen, so its weigh-ins are
+    skipped and the weight level may jump after it. Sick days' weigh-ins are skipped too,
+    the level may jump after a sick spell, and the few days after count for less.
+    History that doesn't reach back far enough to see a break counts as ongoing logging.
+    """
+    f = CalibrationFilter()
+    first = next((i for i, d in enumerate(days) if d.complete), None)
+    if first is None:
+        return f, 0, None
+    kg_by_day = {w.day: w.weight_kg for w in weighins}
+    recent: list[float] = []
+    used, since = 0, None
+    last_logged: date | None = None
+    settle_until: date | None = None
+    last_sick: date | None = None
+    reset = False
+
+    def weigh_in(day: date, sick: bool) -> None:
+        nonlocal used, since, reset, last_sick
+        if sick:
+            last_sick, reset = day, True
+            return
+        kg = kg_by_day.get(day)
+        if kg is None or (settle_until is not None and day < settle_until):
+            return
+        recovering = last_sick is not None and (day - last_sick).days <= CAL_RECOVERY_DAYS
+        f.weigh(kg, CAL_RECOVERY_WEIGHIN_SD if recovering else CAL_WEIGHIN_SD, reset)
+        reset = False
+        used += 1
+        since = since or day
+
+    for d in days[first:]:
+        if d.complete:
+            gap = (d.day - last_logged).days - 1 if last_logged else first
+            if gap >= ADAPTIVE_BREAK_DAYS:
+                settle_until, reset = d.day + timedelta(days=ADAPTIVE_SETTLE_DAYS), True
+            last_logged = d.day
+        weigh_in(d.day, d.sick)
+
+        burn = (d.garmin_total if d.has_garmin else garmin_kcal) + d.manual_exercise
+        burn_sd = CAL_GARMIN_DAY_SD if d.has_garmin else CAL_NO_GARMIN_SD
+        if d.complete:
+            intake, intake_sd = d.kcal, CAL_INTAKE_CV * d.kcal
+            if not d.sick:
+                recent = (recent + [d.kcal])[-CAL_RECENT_INTAKE_DAYS:]
+        else:
+            intake = statistics.fmean(recent) if recent else burn + f.offset
+            intake_sd = CAL_UNLOGGED_SD
+        f.eat(intake - burn, math.hypot(intake_sd, burn_sd), rho)
+    weigh_in(days[-1].day + timedelta(days=1), today_sick)
+    return f, used, since
+
+
+def calibrated_tdee(
+    ended: list[DayRecord],
+    weighins: list[Weighin],
+    rho: float | None,
+    garmin: TdeeEstimate,
+    today_sick: bool = False,
+) -> TdeeEstimate:
+    """Garmin's 7-day burn plus the correction your weigh-ins imply (see the module doc)."""
+    if not garmin.ready or garmin.kcal is None:
+        return TdeeEstimate("calibrated", None, None, False, garmin.note)
+    days = _garmin_days(ended)
+    totals = [d.garmin_total for d in days]
+    history = ended[-CAL_HISTORY_DAYS:]
+    f, used, since = run_calibration(history, weighins, rho or 7700.0, garmin.kcal, today_sick)
+    if used and since is not None:
+        sign = "+" if f.offset >= 0 else "−"
+        note = (
+            f"Garmin's burn {sign} {abs(f.offset):,.0f} kcal/day, the correction your "
+            f"{used} weigh-in{'s' * (used != 1)} since {since:%b} {since.day} point to."
+        )
+    else:
+        note = "Garmin's burn, until there are weigh-ins since you started logging to check it."
+    return TdeeEstimate(
+        "calibrated",
+        garmin.kcal + statistics.fmean(d.manual_exercise for d in days) + f.offset,
+        math.hypot(_sd(totals) / math.sqrt(len(totals)), math.sqrt(f.p_oo)),
+        True,
+        note,
+        days_used=len(days),
+        resting_kcal=garmin.resting_kcal,
+        exercise_kcal=statistics.fmean(d.garmin_exercise + d.manual_exercise for d in days),
+        typical_step_kcal=garmin.typical_step_kcal,
+        step_kcal=garmin.step_kcal,
+        offset_kcal=f.offset,
+        weighins_used=used,
+    )
+
+
+def choose(
+    method: str, garmin: TdeeEstimate, adaptive: TdeeEstimate, calibrated: TdeeEstimate
+) -> TdeeEstimate:
+    """The estimate that sets targets: `auto` is the calibrated one."""
     if method == "garmin":
         return garmin
     if method == "adaptive":
         return adaptive if adaptive.ready else garmin
-    return adaptive if adaptive.ready else garmin
+    if calibrated.ready:
+        return calibrated
+    return adaptive if method == "auto" and adaptive.ready else garmin
 
 
 def ended_days(records: list[DayRecord], today: date) -> list[DayRecord]:

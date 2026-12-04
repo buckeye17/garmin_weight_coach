@@ -83,7 +83,7 @@ garmin_weight_coach/
 │  ├─ analysis/
 │  │  ├─ food_day.py            # food-day boundaries
 │  │  ├─ trend.py               # smoothed weight trend
-│  │  ├─ tdee.py                # Garmin and adaptive expenditure estimates
+│  │  ├─ tdee.py                # Garmin, adaptive and calibrated expenditure estimates
 │  │  ├─ projection.py          # 28-day projection + uncertainty
 │  │  ├─ targets.py             # calorie / macro targets with guardrails
 │  │  └─ units.py
@@ -211,11 +211,12 @@ Instead of a flat 3,500 kcal/lb, the fat vs. lean split of loss follows Forbes' 
 |---|---|---|
 | **Garmin** | mean Garmin total kcal (resting + active) over the last 7 full food days | immediately |
 | **Adaptive (trend-based)** | mean logged intake − ρ × weight slope over a trailing window (default 21 days; needs weigh-ins spanning ≥ 14 days and ≥ 10 complete food days). The slope is a least-squares fit to the daily weigh-ins, not the smoothed trend's change, which takes weeks to settle on a new rate | after ~2–3 weeks of food logging; shows "calibrating" until then |
+| **Calibrated** (default) | Garmin's 7-day mean plus a correction learned by a Kalman filter over the last 120 food days. State: weight without water noise, which moves by (intake − Garmin's daily total − correction) ÷ ρ, and the correction, starting at 0 ± 300 kcal/day (Garmin as the prior) and drifting up to 15 kcal/day per day. Weigh-ins count as ± 0.6 kg (± 1 kg for 3 days after being sick; skipped while sick and in the first week after logging starts, with the weight level free to jump after either); logged intake ± 12 %, unlogged days ± 900 kcal. Gaps in logging or weigh-ins leave the correction where it was, and one noisy weigh-in barely moves it, so targets don't swing the way the 21-day slope fit can | immediately (Garmin's until there are weigh-ins) |
 
-Both include whatever workouts you did. Each estimate also reports the mean **net workout kcal** per day over its own days (Garmin activity kcal minus the resting burn for the activity's duration, at the rate of finished days, since Garmin accrues resting kcal through the day), and a **base** burn without it, which targets start from (§7.5).
+All include whatever workouts you did. Each estimate also reports the mean **net workout kcal** per day over its own days (Garmin activity kcal minus the resting burn for the activity's duration, at the rate of finished days, since Garmin accrues resting kcal through the day), and a **base** burn without it, which targets start from (§7.5).
 
 ### 7.4 Projection (28 days)
-- Scenarios: **at your target** (a typical day's calorie target, meaning the base target plus the eat-back share of the average workout, with the burn estimate that sets targets; works from day one), and **as eaten** with each available TDEE method (mean intake over the complete days among the last 7 food days; shown once ≥ 3 are complete).
+- Scenarios: **at your target** (a typical day's calorie target, meaning the base target plus the eat-back share of the average workout, with the burn estimate that sets targets; works from day one), and **as eaten** with Garmin's and the calibrated burn (mean intake over the complete days among the last 7 food days; shown once ≥ 3 are complete).
 - Simulated day by day. Expenditure falls as weight drops (default −22 kcal/day per kg lost, configurable), and ρ is updated as fat mass changes.
 - Uncertainty band (10th–90th percentile) via Monte Carlo: bootstrap the daily intakes and sample TDEE from its estimate's standard error (Garmin's includes a 5 % systematic term).
 - Chart: trend weight history + both projections with bands, goal line, and data-completeness indicators ("6/7 days logged", provisional days).
@@ -224,7 +225,7 @@ Both include whatever workouts you did. Each estimate also reports the mean **ne
 ### 7.5 Targets
 From goal loss per month (in the display unit):
 - Daily deficit = goal × ρ / 30.44 days.
-- Calorie target = base TDEE (without workouts, §7.3) − deficit, plus that food day's workouts (below). Settings picks the TDEE: **Auto** (adaptive once calibrated, else Garmin), Garmin, or Trend-based.
+- Calorie target = base TDEE (without workouts, §7.3) − deficit, plus that food day's workouts (below). Settings picks the TDEE: **Auto** (calibrated, or trend-based / Garmin without Garmin data), Calibrated, Garmin, or Trend-based.
 - **Same-day workouts:** each food day adds a share (default 75 %, set in Settings; 0 turns workout credit off) of the net kcal of the Garmin activities that started in it, live, so a manual sync after a workout raises that day's target. It adds on top of a manual calorie override too. The extra kcal go 25/75 to fat/carbs (all to whichever isn't overridden), with fiber and sugar scaled along. Because the base leaves workouts out, a workout is credited once, on its own day, not again through next week's burn average. Rest days are correspondingly a little lower than the all-in burn. Only recorded activities count; extra walking stays in the base.
 - Guardrails: warn and cap if the goal exceeds ~1 % of body weight per week (configurable); calorie target never below 75 % of Garmin's resting kcal, nor below 1,200 kcal (hard floor — the app shows the slower rate this allows). A floor at the full resting burn left heavier, mostly sedentary users only their few hundred kcal of daily activity to cut, so it blocked ordinary goals of 0.5–1 % per week.
 - Protein: 2.4 g per kg of lean mass (from the scale; ≈ 1.1 g/lb).

@@ -4,7 +4,11 @@ from gwc.analysis import targets as t
 from gwc.analysis.tdee import TdeeEstimate
 from gwc.analysis.units import WeightUnit, fmt_weight
 
-METHOD_LABELS = {"garmin": "Garmin burn", "adaptive": "trend-based burn"}
+METHOD_LABELS = {
+    "garmin": "Garmin burn",
+    "adaptive": "trend-based burn",
+    "calibrated": "calibrated burn",
+}
 
 
 def fmt_rate(kg_per_month: float | None, unit: WeightUnit) -> str:

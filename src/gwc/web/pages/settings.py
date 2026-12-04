@@ -323,9 +323,10 @@ def _targets_card() -> dmc.Card:
                         dmc.Select(
                             id="tdee-method",
                             label="Burn estimate",
-                            description="Auto: trend-based once calibrated",
+                            description="Auto: Garmin's, corrected by your weigh-ins",
                             data=[
                                 {"value": "auto", "label": "Auto"},
+                                {"value": "calibrated", "label": "Calibrated"},
                                 {"value": "garmin", "label": "Garmin"},
                                 {"value": "adaptive", "label": "Trend-based"},
                             ],

@@ -13,12 +13,14 @@ often eat after midnight and sleep after 4am.
 - Days marked partial or not logged are left out of averages; say so when it matters.
 - The user can mark days sick on Today, from falling ill until they feel normal again, \
 so recovery days with a big appetite count too. Sick days are left out of the "as eaten" \
-intake, both burn estimates, projections and the weight trend, so a dip or rebound around \
+intake, the burn estimates, projections and the weight trend, so a dip or rebound around \
 being ill isn't progress or a setback. Tool results label them.
 - Weight trend is a smoothed average of weigh-ins; single weigh-ins are noisy (water, \
 salt, timing), so judge progress by the trend over a week or more.
-- Calorie targets come from the monthly goal and a burn estimate (Garmin's, or a \
-trend-based one computed from intake and weight change), never below 75% of Garmin's \
+- Calorie targets come from the monthly goal and a burn estimate (by default \
+Garmin's, corrected by how the user's weight has actually moved against what they \
+logged; or Garmin's alone, or a trend-based one from intake and weight change), never \
+below 75% of Garmin's \
 resting burn or 1,200 kcal. \
 The burn behind targets leaves workouts and above-usual steps out; each food day's \
 target then adds a share (default 75%) of that day's workout calories above resting \

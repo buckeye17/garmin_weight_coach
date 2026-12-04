@@ -111,7 +111,8 @@ def project(
 
 
 def scenarios(snap: Snapshot, target_kcal: float | None) -> list[Projection]:
-    """At-target first (works from day one), then logged intake with each burn estimate."""
+    """At-target first (works from day one), then logged intake with Garmin's burn and
+    the calibrated one."""
     if snap.weight_kg is None or snap.fat_kg is None:
         return []
     common = {
@@ -134,7 +135,7 @@ def scenarios(snap: Snapshot, target_kcal: float | None) -> list[Projection]:
         )
     intakes = snap.intakes7
     if len(intakes) >= MIN_LOGGED_FOR_PROJECTION:
-        for est in (snap.garmin, snap.adaptive):
+        for est in (snap.garmin, snap.calibrated):
             if est.ready:
                 out.append(
                     project(
