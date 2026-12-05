@@ -23,7 +23,7 @@ from gwc.analysis.targets import NO_GOAL, TargetPlan, day_targets, refreeze_toda
 from gwc.analysis.units import weight_unit
 from gwc.db.models import FoodLog, ManualActivity
 from gwc.db.session import session_scope
-from gwc.gout import daily, flares, triggers
+from gwc.gout import daily, flares, protection, triggers, water
 from gwc.gout.profiles import Exposure, ProfileBook
 from gwc.nutrition import foods, log
 from gwc.web.components.analysis_text import flag_messages, plan_summary
@@ -659,10 +659,12 @@ def render_day(selected, _edited):
         # Flare days are calendar dates; "today" on this page is the food day.
         calendar_today = now().astimezone(zone).date()
         gout = today_card(
-            triggers.report(s, zone, gout_at),
+            triggers.report(s, zone, gout_at, book),
             flares.active_flare(s),
             calendar_today,
             calendar_today if day == today else day,
+            protection.for_day(s, zone, day, book),
+            live=day == today,
         )
 
     if day == today:
@@ -743,6 +745,22 @@ def rate_flare_today(values, done):
             current.medications if current else None,
             current.note if current else None,
         )
+    return (done or 0) + 1
+
+
+@callback(
+    Output("edit-done", "data", allow_duplicate=True),
+    Input({"type": "today-water", "ml": ALL}, "n_clicks"),
+    State("edit-done", "data"),
+    prevent_initial_call=True,
+)
+def add_water_today(_clicks, done):
+    """The gout card's water buttons: add a glass, or undo the last one."""
+    clicked = triggered_click()
+    if clicked is None:
+        raise PreventUpdate
+    with session_scope() as s:
+        water.tap(s, tz(), now(), int(clicked["ml"]))
     return (done or 0) + 1
 
 

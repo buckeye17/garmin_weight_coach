@@ -129,6 +129,7 @@ class Activity(TimestampMixin, Base):
     distance_m: Mapped[float | None] = mapped_column(Float)
     kcal: Mapped[float | None] = mapped_column(Float)
     avg_hr: Mapped[int | None] = mapped_column(Integer)
+    water_ml: Mapped[float | None] = mapped_column(Float)  # Garmin's sweat-loss estimate
 
 
 class ManualActivity(TimestampMixin, Base):
@@ -389,8 +390,25 @@ class GoutProfile(TimestampMixin, Base):
     alcohol_g: Mapped[float] = mapped_column(Float)  # ethanol
     # A sugar-sweetened drink or fruit juice: its sugar counts toward the sweet-drink factor.
     sweet_drink: Mapped[bool] = mapped_column(Boolean, default=False)
+    # What counts toward protection, per 100 g. None: not estimated yet (profiles from
+    # before these were added); estimate.py fills them in without touching the rest.
+    fluid_ml: Mapped[float | None] = mapped_column(Float)  # non-alcoholic drink volume
+    lowfat_dairy_g: Mapped[float | None] = mapped_column(Float)  # low-fat milk and yogurt
+    coffee_ml: Mapped[float | None] = mapped_column(Float)  # brewed coffee
+    cherry_g: Mapped[float | None] = mapped_column(Float)  # cherries and cherry juice
+    vitamin_c_mg: Mapped[float | None] = mapped_column(Float)
     source: Mapped[str] = mapped_column(String(16))  # ai | manual
     note: Mapped[str | None] = mapped_column(Text)
+
+
+class WaterLog(TimestampMixin, Base):
+    """A glass of water, logged from the gout card's quick-add buttons."""
+
+    __tablename__ = "water_log"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    drunk_at: Mapped[datetime] = mapped_column(index=True)
+    ml: Mapped[float] = mapped_column(Float)
 
 
 class GoutFlare(TimestampMixin, Base):

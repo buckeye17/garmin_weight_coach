@@ -23,6 +23,11 @@ DEFAULTS: dict[str, Any] = {
     "targets.steps_eat_back_pct": 50,
     # Which country's menus restaurant lookups use (recipes and portions differ by country).
     "food.country": "United States",
+    # Gout protection goals for a food day. Fluids rise by Garmin's sweat estimate.
+    "gout.fluid_goal_ml": 2500,
+    "gout.dairy_goal": 2,  # servings of low-fat milk or yogurt
+    "gout.vitamin_c_goal_mg": 500,
+    "gout.cherry_goal": 1,  # servings of about 10–12 cherries
 }
 
 

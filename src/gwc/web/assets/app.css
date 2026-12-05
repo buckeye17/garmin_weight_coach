@@ -291,3 +291,82 @@ input, select, textarea {
 .gwc-scan-btn.is-on {
   background: #ffd43b;
 }
+
+/* Gout outlook (Today and Gout): label · bar · value rows */
+.gwc-gout-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+}
+
+/* Gout page: the 48-hour timeline */
+.gwc-tl-lane {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+.gwc-tl-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--mantine-color-default-border);
+}
+.gwc-tl-mark {
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+.gwc-tl-mark:hover {
+  filter: brightness(1.15);
+}
+.gwc-tl-mark:focus-visible {
+  outline: 2px solid var(--mantine-primary-color-filled);
+  outline-offset: 2px;
+}
+.gwc-tl-empty {
+  font-size: var(--mantine-font-size-xs);
+  color: var(--mantine-color-dimmed);
+}
+.gwc-tl-axis {
+  position: relative;
+  height: 16px;
+  font-size: 11px;
+  color: var(--mantine-color-dimmed);
+}
+.gwc-tl-key {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+.gwc-tl-ring {
+  border: 2px solid var(--mantine-color-blue-6);
+  border-radius: 50%;
+  box-sizing: border-box;
+}
+
+/* Trends: the gout factor calendar and the before-flares comparison */
+.gwc-cal-row {
+  display: grid;
+  grid-template-columns: 80px minmax(0, 1fr);
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 3px;
+}
+.gwc-cal-cells {
+  display: grid;
+  gap: 2px;
+}
+.gwc-cal-cell {
+  height: 13px;
+  border-radius: 2px;
+}
+.gwc-cmp-row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) 72px;
+  gap: 8px;
+  align-items: center;
+}

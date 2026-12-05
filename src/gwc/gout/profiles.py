@@ -1,4 +1,5 @@
-"""Purine, alcohol and sweet-drink values for foods and logged entries.
+"""Purine, alcohol and sweet-drink values for foods and logged entries, and what
+counts toward protection: fluids, low-fat dairy, coffee, cherries and vitamin C.
 
 USDA's data has no purines, so every food gets a `GoutProfile` estimated by
 Claude (estimate.py) that the user can override. Values are per 100 g. An entry
@@ -7,7 +8,7 @@ entry), its food's profile, or for a recipe without one, its ingredients'
 profiles weighted by grams. An entry with none of those is "not estimated yet".
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -18,6 +19,18 @@ from gwc.db.models import Food, FoodLog, FoodSource, GoutProfile
 GRAMS_PER_DRINK = 14.0
 MAX_PURINE_PER_100G = 3000.0  # brewer's yeast is around 2,000
 MAX_ALCOHOL_PER_100G = 80.0
+# Protective values: column -> most per 100 g. Vitamin C is high for supplements.
+PROTECT_MAX = {
+    "fluid_ml": 105.0,
+    "lowfat_dairy_g": 100.0,
+    "coffee_ml": 100.0,
+    "cherry_g": 100.0,
+    "vitamin_c_mg": 100_000.0,
+}
+PROTECT_KEYS = tuple(PROTECT_MAX)
+DAIRY_SERVING_G = 240.0  # a cup of milk or yogurt
+COFFEE_CUP_ML = 240.0  # an 8 oz cup
+CHERRY_SERVING_G = 80.0  # about 10–12 cherries, the serving in Zhang et al. (2012)
 
 
 @dataclass(frozen=True)
@@ -29,6 +42,12 @@ class Per100:
     sweet_drink: bool
     source: str  # ai | manual | recipe
     note: str | None = None
+    fluid_ml: float = 0.0
+    lowfat_dairy_g: float = 0.0
+    coffee_ml: float = 0.0
+    cherry_g: float = 0.0
+    vitamin_c_mg: float = 0.0
+    protect_known: bool = True  # False: the protective values aren't estimated yet
 
 
 @dataclass(frozen=True)
@@ -39,6 +58,11 @@ class Exposure:
     animal_purine_mg: float = 0.0
     alcohol_g: float = 0.0
     sweet_sugar_g: float = 0.0
+    fluid_ml: float = 0.0
+    lowfat_dairy_g: float = 0.0
+    coffee_ml: float = 0.0
+    cherry_g: float = 0.0
+    vitamin_c_mg: float = 0.0
 
     @property
     def plant_purine_mg(self) -> float:
@@ -48,18 +72,47 @@ class Exposure:
     def drinks(self) -> float:
         return self.alcohol_g / GRAMS_PER_DRINK
 
+    @property
+    def dairy_servings(self) -> float:
+        return self.lowfat_dairy_g / DAIRY_SERVING_G
+
+    @property
+    def coffee_cups(self) -> float:
+        return self.coffee_ml / COFFEE_CUP_ML
+
+    @property
+    def cherry_servings(self) -> float:
+        return self.cherry_g / CHERRY_SERVING_G
+
+    @property
+    def protective(self) -> bool:
+        """Adds anything toward protection besides fluids."""
+        return (
+            self.lowfat_dairy_g >= 1
+            or self.coffee_ml >= 1
+            or self.cherry_g >= 1
+            or (self.vitamin_c_mg >= 50)
+        )
+
     def __add__(self, other: "Exposure") -> "Exposure":
         return Exposure(
-            self.purine_mg + other.purine_mg,
-            self.animal_purine_mg + other.animal_purine_mg,
-            self.alcohol_g + other.alcohol_g,
-            self.sweet_sugar_g + other.sweet_sugar_g,
+            **{f.name: getattr(self, f.name) + getattr(other, f.name) for f in fields(Exposure)}
         )
 
 
 def scaled(p: Per100, grams: float) -> Exposure:
     f = grams / 100
-    return Exposure(p.purine_mg * f, p.animal_purine_mg * f, p.alcohol_g * f, p.sweet_sugar_g * f)
+    return Exposure(
+        p.purine_mg * f,
+        p.animal_purine_mg * f,
+        p.alcohol_g * f,
+        p.sweet_sugar_g * f,
+        **{k: getattr(p, k) * f for k in PROTECT_KEYS},
+    )
+
+
+def clean_protect(key: str, value: float | None) -> float:
+    return min(PROTECT_MAX[key], max(0.0, float(value or 0)))
 
 
 def clean_values(
@@ -97,13 +150,14 @@ class ProfileBook:
             return _per100(row, sweet)
         if food.source is not FoodSource.RECIPE or not food.recipe_items:
             return None
-        total, weight = Exposure(), 0.0
+        total, weight, known = Exposure(), 0.0, True
         for item in food.recipe_items:
             p = self.for_food(item.ingredient_id, seen | {food.id})
             if p is None:
                 return None
             total += scaled(p, item.grams)
             weight += item.grams
+            known = known and p.protect_known
         final = food.recipe_yield_g or weight
         if final <= 0:
             return None
@@ -116,6 +170,8 @@ class ProfileBook:
             sweet_drink=total.sweet_sugar_g > 0,
             source="recipe",
             note="From the recipe's ingredients",
+            **{k: getattr(total, k) * f for k in PROTECT_KEYS},
+            protect_known=known,
         )
 
     def for_entry(self, entry: FoodLog) -> Per100 | None:
@@ -141,6 +197,8 @@ def _per100(row: GoutProfile, sweet_sugar_g: float) -> Per100:
         sweet_drink=row.sweet_drink,
         source=row.source,
         note=row.note,
+        **{k: getattr(row, k) or 0.0 for k in PROTECT_KEYS},
+        protect_known=row.fluid_ml is not None,
     )
 
 
@@ -155,8 +213,13 @@ def save_profile(
     sweet_drink: bool,
     source: str,
     note: str | None = None,
+    protect: dict[str, float | None] | None = None,
 ) -> GoutProfile:
-    """Insert or replace the profile of a food or of one entry (exactly one of the two)."""
+    """Insert or replace the profile of a food or of one entry (exactly one of the two).
+
+    `protect` sets the protective values (PROTECT_KEYS); left out, a profile keeps the
+    ones it has, so correcting purines doesn't lose them.
+    """
     if (food_id is None) == (food_log_id is None):
         raise ValueError("Give a food or an entry")
     q = select(GoutProfile).where(
@@ -174,8 +237,15 @@ def save_profile(
     row.sweet_drink = bool(sweet_drink)
     row.source = source
     row.note = (note or "").strip()[:500] or None
+    if protect is not None:
+        set_protect(row, protect)
     s.flush()
     return row
+
+
+def set_protect(row: GoutProfile, values: dict[str, float | None]) -> None:
+    for key in PROTECT_KEYS:
+        setattr(row, key, clean_protect(key, values.get(key)))
 
 
 def save_entry_override(
@@ -207,6 +277,10 @@ def save_entry_override(
         "source": "manual",
         "note": "Set by you",
     }
+    current = ProfileBook(s).for_entry(entry)
+    if current is not None and current.protect_known:
+        # A new row (a one-off entry, or a recipe getting its own) keeps what it had.
+        values["protect"] = {k: getattr(current, k) for k in PROTECT_KEYS}
     food = s.get(Food, entry.food_id) if entry.food_id is not None else None
     if food is not None:
         stale = s.scalars(select(GoutProfile).where(GoutProfile.food_log_id == entry.id)).first()

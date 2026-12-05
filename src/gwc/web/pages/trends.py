@@ -12,12 +12,16 @@ from gwc.analysis.targets import frozen_targets
 from gwc.analysis.units import WeightUnit, kg_to, weight_unit
 from gwc.db.models import Activity, BodyComp, DailySummary, Sleep
 from gwc.db.session import session_scope
-from gwc.gout import daily, flares
+from gwc.gout import daily, flares, triggers
+from gwc.gout.factor_days import factor_calendar
 from gwc.web.components import charts
 from gwc.web.components.common import card, now, page_header, tz
+from gwc.web.components.gout_panels import factor_calendar as calendar_view
+from gwc.web.components.gout_panels import flare_comparison
 from gwc.web.format import fmt_day
 
 RANGES = {"30": 30, "90": 90, "365": 365, "all": None}
+CALENDAR_MAX_DAYS = 90  # columns stay readable on a phone, scrolling sideways
 NOWRAP = {"whiteSpace": "nowrap"}
 
 
@@ -70,6 +74,21 @@ def layout(**_kwargs):
                         "Estimated purines eaten each day; meat and seafood matter most for "
                         "gout. Dotted lines mark 400 mg (a low-purine diet) and 1,000 mg "
                         "(more than a typical diet). Shaded spans are flares.",
+                    ),
+                    card(
+                        dmc.Stack(
+                            [
+                                dmc.Title("Gout factors", order=5),
+                                dmc.Text(
+                                    "Each day's triggers (orange) and protection (blue), "
+                                    "under your flares. Hover a square for its numbers.",
+                                    size="xs",
+                                    c="dimmed",
+                                ),
+                                dmc.Box(id="trends-gout"),
+                            ],
+                            gap="xs",
+                        )
                     ),
                     _chart_card("Sleep", "trends-sleep"),
                     _chart_card("Steps", "trends-steps"),
@@ -265,6 +284,21 @@ def _purines_fig(s, start: date, end: date, scheme) -> go.Figure:
     return fig
 
 
+def _gout_panel(s, start: date, end: date) -> list:
+    first = max(start, end - timedelta(days=CALENDAR_MAX_DAYS - 1))
+    days = [first + timedelta(days=i) for i in range((end - first).days + 1)]
+    zone = tz()
+    children: list = [calendar_view(factor_calendar(s, zone, first, end), days)]
+    if first > start:
+        children.append(
+            dmc.Text(f"The last {CALENDAR_MAX_DAYS} days of this range.", size="xs", c="dimmed")
+        )
+    all_flares = flares.list_flares(s)
+    lookbacks = [triggers.lookback(s, zone, f, all_flares) for f in all_flares]
+    children += [dmc.Divider(), flare_comparison(lookbacks)]
+    return children
+
+
 def _sleep_fig(s, start: date, end: date, scheme) -> go.Figure:
     rows = s.scalars(
         select(Sleep)
@@ -350,6 +384,7 @@ def _activities(s, start: date):
     Output("trends-steps", "figure"),
     Output("trends-purines", "figure"),
     Output("trends-activities", "children"),
+    Output("trends-gout", "children"),
     Input("trends-range", "value"),
     Input("color-scheme", "data"),
 )
@@ -364,6 +399,7 @@ def render(range_key, scheme):
         sleep = _sleep_fig(s, start, snap.today, scheme)
         purines = _purines_fig(s, start, snap.today, scheme)
         activities = _activities(s, start)
+        gout = _gout_panel(s, start, snap.today)
     figs = [
         _weight_fig(snap, start, unit, scheme),
         _fat_fig(snap, start, scheme),
@@ -375,7 +411,7 @@ def render(range_key, scheme):
     for fig in figs:
         if fig.layout.xaxis.visible is not False:
             fig.update_xaxes(range=[start - timedelta(hours=12), snap.today + timedelta(hours=12)])
-    return *figs, activities
+    return *figs, activities, gout
 
 
 dash.register_page(

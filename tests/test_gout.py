@@ -65,7 +65,8 @@ def entry(s, f: Food | None, grams: float, at: datetime, *, sugar=0.0, desc=None
     return e
 
 
-def profile(s, f: Food, purine, animal=0.0, alcohol=0.0, sweet=False, source="ai"):
+def profile(s, f: Food, purine, animal=0.0, alcohol=0.0, sweet=False, source="ai", **protect):
+    """A complete profile; protective values (PROTECT_KEYS) default to 0."""
     return profiles.save_profile(
         s,
         food_id=f.id,
@@ -74,6 +75,7 @@ def profile(s, f: Food, purine, animal=0.0, alcohol=0.0, sweet=False, source="ai
         alcohol_g=alcohol,
         sweet_drink=sweet,
         source=source,
+        protect={k: protect.get(k, 0.0) for k in profiles.PROTECT_KEYS},
     )
 
 
@@ -490,7 +492,8 @@ def test_gout_page_and_today_card_render(app, db):
 
     card = today.render_day(None, 0)[19]
     text = str(card)
-    assert "Gout triggers" in text and "how bad is it today" in text and "It's over" in text
+    assert "Gout outlook" in text and "how bad is it today" in text and "It's over" in text
+    assert "Pushing up" in text and "Holding down · today" in text and "today-water" in text
     assert "'label': 'None'" not in text
 
     # Today's card rates whichever flare day is being viewed; unrated days say what
@@ -555,6 +558,31 @@ def test_edit_dialog_asks_for_a_rating_only_when_moved_earlier():
     assert shown == "flex" and "Thu Nov 5" in label and "Fri Nov 6" in label
 
 
+def _pattern_ids(component) -> list[dict]:
+    found, stack = [], [component]
+    while stack:
+        c = stack.pop()
+        if isinstance(c, (list, tuple)):
+            stack.extend(c)
+        elif hasattr(c, "to_plotly_json"):
+            if isinstance(getattr(c, "id", None), dict):
+                found.append(c.id)
+            stack.append(getattr(c, "children", None))
+    return found
+
+
+def _callback_patterns() -> dict[str, set]:
+    from dash._callback import GLOBAL_CALLBACK_LIST
+
+    patterns = {}
+    for cb in GLOBAL_CALLBACK_LIST:
+        for i in cb["inputs"]:
+            if i["id"].startswith("{"):
+                pid = json.loads(i["id"])
+                patterns[pid["type"]] = set(pid)
+    return patterns
+
+
 def test_flare_controls_match_their_callbacks(app):
     """A pattern id only reaches its callback when the keys match exactly."""
     import json
@@ -594,3 +622,217 @@ def test_flare_controls_match_their_callbacks(app):
             assert set(cid) == patterns[cid["type"]], cid
             seen.add(cid["type"])
     assert {"today-gout-sev", "today-gout-end", "gout-day-sev", "gout-day"} <= seen
+
+
+# --------------------------------------------------------------------------- protection
+
+
+def _drinks(s):
+    """Yogurt (low-fat dairy), coffee and cola, with complete profiles."""
+    yogurt = food(s, "Protein yogurt")
+    coffee = food(s, "Coffee")
+    cola = food(s, "Cola", sugar=10)
+    profile(s, yogurt, 5, lowfat_dairy_g=100, fluid_ml=0, vitamin_c_mg=1)
+    profile(s, coffee, 0, coffee_ml=100, fluid_ml=100)
+    profile(s, cola, 0, sweet=True, fluid_ml=100)
+    return yogurt, coffee, cola
+
+
+def test_protection_counts_drinks_water_and_sweat(db):
+    from gwc.gout import protection, water
+
+    with session_scope() as s:
+        yogurt, coffee, cola = _drinks(s)
+        entry(s, yogurt, 240, NOW - timedelta(hours=1))  # one serving
+        entry(s, coffee, 480, NOW - timedelta(hours=2))  # two cups
+        entry(s, cola, 355, NOW - timedelta(hours=3))
+        water.add_water(s, NOW - timedelta(minutes=30), 500)
+        s.add(
+            Activity(
+                garmin_activity_id=7,
+                activity_type="running",
+                name="Run",
+                start_at=NOW - timedelta(hours=4),
+                duration_s=1800,
+                kcal=400,
+                water_ml=600,
+            )
+        )
+        s.flush()
+        p = protection.for_day(s, NY, date(2026, 11, 5))
+    fluids = p.get("fluids")
+    assert fluids.value == pytest.approx(480 + 355 + 500)
+    assert fluids.goal == pytest.approx(2500 + 600) and p.sweat_ml == 600
+    assert p.get("dairy").value == pytest.approx(1) and p.get("coffee").counts
+    assert p.get("coffee").text == "2 cups" and p.get("cherries").share == 0
+    # Fluids 1,335/3,100, dairy 1/2, coffee met, vitamin C ~0, cherries 0.
+    assert p.score == pytest.approx((1335 / 3100 + 0.5 + 1 + 2.4 / 500 + 0) / 5, abs=0.01)
+    assert p.gaps()[:2] == ["1.8 L of fluids", "a cup of low-fat milk or yogurt"]
+
+
+def test_coffee_never_counts_against_you(db):
+    from gwc.gout import protection
+
+    with session_scope() as s:
+        p = protection.for_day(s, NY, date(2026, 11, 5))
+    coffee = p.get("coffee")
+    assert not coffee.counts and coffee.text == "None" and coffee.goal_text == "if you drink it"
+    assert not p.logged and p.score == 0
+
+
+def test_water_tap_adds_and_undoes(db):
+    from gwc.gout import water
+
+    with session_scope() as s:
+        water.tap(s, NY, NOW - timedelta(hours=1), 250)
+        water.tap(s, NY, NOW, 500)
+        water.tap(s, NY, NOW, 0)  # undo the 500
+        assert [w.ml for w in water.between(s, NOW - timedelta(days=1), NOW + timedelta(1))] == [
+            250
+        ]
+        with pytest.raises(ValueError):
+            water.add_water(s, NOW, 5000)
+
+
+def test_old_profiles_get_protection_filled_in(db, monkeypatch):
+    monkeypatch.setattr(estimate, "utcnow", lambda: NOW)
+    with session_scope() as s:
+        steak = food(s, "Steak")
+        profiles.save_profile(  # from before the protective values: none set
+            s,
+            food_id=steak.id,
+            purine_mg=120,
+            animal_purine_mg=120,
+            alcohol_g=0,
+            sweet_drink=False,
+            source="manual",
+        )
+        assert [i["key"] for i in estimate.pending(s, NOW)] == [f"food:{steak.id}"]
+
+    def respond(req):
+        item = json.loads(req.messages[0]["content"])["items"][0]
+        row = {
+            "key": item["key"],
+            "purine_mg": 999,
+            "animal_purine_mg": 999,
+            "alcohol_g": 0,
+            "sweet_drink": False,
+            "note": "",
+            **{k: 0 for k in profiles.PROTECT_KEYS},
+            "vitamin_c_mg": 2,
+        }
+        return LLMResult(text="", data={"items": [row]})
+
+    llm.set_backend_override(Backend(respond))
+    assert estimate.estimate_pending() == 1
+    with session_scope() as s:
+        row = s.query(GoutProfile).one()
+        assert row.purine_mg == 120 and row.source == "manual"  # kept
+        assert row.vitamin_c_mg == 2 and row.fluid_ml == 0
+        assert estimate.pending(s, NOW) == []
+
+
+def test_correcting_purines_keeps_protection(db):
+    with session_scope() as s:
+        yogurt, _coffee, _cola = _drinks(s)
+        e = entry(s, None, 200, NOW, desc="Yogurt parfait")
+        profiles.save_profile(
+            s,
+            food_log_id=e.id,
+            purine_mg=10,
+            animal_purine_mg=0,
+            alcohol_g=0,
+            sweet_drink=False,
+            source="ai",
+            protect={"lowfat_dairy_g": 50, "fluid_ml": 0},
+        )
+        profiles.save_entry_override(
+            s, e.id, purine_mg=30, animal_purine_mg=0, alcohol_g=0, sweet_drink=False
+        )
+        x = profiles.ProfileBook(s).exposure(e)
+    assert x.purine_mg == pytest.approx(30) and x.lowfat_dairy_g == pytest.approx(100)
+
+
+def test_report_load_and_lookback_protection(db):
+    from gwc.gout import water
+
+    with session_scope() as s:
+        liver = food(s, "Liver")
+        profile(s, liver, 300, 300)
+        yogurt, _coffee, _cola = _drinks(s)
+        entry(s, liver, 400, NOW - timedelta(hours=30))  # 1,200 weighted: elevated
+        rep = triggers.report(s, NY, NOW)
+        purines = rep.factor("purines")
+        assert purines.short == "1,200 mg" and 0.5 < purines.load < 0.75
+        assert rep.load == pytest.approx(purines.load)
+
+        start = NOW + timedelta(hours=2)
+        for k in range(4, 34):
+            entry(s, yogurt, 480, start - timedelta(days=k, hours=3))
+        water.add_water(s, start - timedelta(hours=5), 750)
+        flare = flares.save_flare(
+            s, None, started_at=start, tz=str(NY), joints=["Big toe"], note="", severity=3
+        )
+        lb = triggers.lookback(s, NY, flare, [flare])
+    assert lb.protect["fluids"] == pytest.approx(750) and lb.protect["dairy"] == 0
+    assert lb.protect_typical["dairy"] == pytest.approx(2)
+
+
+def test_factor_calendar_tones(db):
+    from gwc.gout.factor_days import factor_calendar
+
+    with session_scope() as s:
+        liver = food(s, "Liver")
+        profile(s, liver, 300, 300)
+        yogurt, _coffee, _cola = _drinks(s)
+        entry(s, liver, 400, NOW)  # 1,200 mg in a day: high
+        entry(s, yogurt, 480, NOW)  # two servings: met
+        flares.save_flare(
+            s, None, started_at=NOW + timedelta(days=1), tz=str(NY), joints=[], note="", severity=2
+        )
+        rows = {r.key: r for r in factor_calendar(s, NY, date(2026, 11, 4), date(2026, 11, 6))}
+    assert [c.tone for c in rows["purines"].cells] == ["nodata", "high", "nodata"]
+    assert [c.tone for c in rows["dairy"].cells] == ["nodata", "met", "nodata"]
+    assert [c.tone for c in rows["flare"].cells] == ["none", "none", "flare"]
+    assert rows["fluids"].cells[1].tone == "none"  # no drinks: short of the goal
+    assert list(rows)[:2] == ["flare", "purines"] and "cherries" in rows
+
+
+def test_gout_page_outlook_timeline_and_water(app, db):
+    from gwc.db.types import utcnow
+    from gwc.web.pages import gout, today
+
+    at = utcnow()
+    with session_scope() as s:
+        steak = food(s, "Steak")
+        beer = food(s, "Beer")
+        profile(s, steak, 120, 120)
+        profile(s, beer, 10, 0, 3.9, fluid_ml=0)
+        yogurt, coffee, _cola = _drinks(s)
+        for f, grams, hours in (
+            (steak, 300, 30),
+            (beer, 355, 3),
+            (yogurt, 240, 2),
+            (coffee, 240, 1),
+        ):
+            entry(s, f, grams, at - timedelta(hours=hours))
+
+    panel = gout.render(0)[0]
+    text = str(panel)
+    assert "Right now" in text and "Pushing up" in text and "Last 48 hours" in text
+    assert "gout-mark" in text and "Steak" in text and "low-fat dairy" in text
+
+    patterns = _callback_patterns()
+    marks = [i for i in _pattern_ids(panel) if i["type"] in ("gout-mark", "gout-water")]
+    assert {i["type"] for i in marks} == {"gout-mark", "gout-water"}
+    assert all(set(i) == patterns[i["type"]] for i in marks)
+    keys = [json.dumps(i, sort_keys=True) for i in _pattern_ids(panel)]
+    assert len(keys) == len(set(keys))  # a beer is both purines and alcohol: unique ids
+
+    with session_scope() as s:
+        from gwc.gout import water
+
+        water.tap(s, NY, at, 250)
+    assert "Undo" in str(gout.render(0)[0])
+    card = str(today.render_day(None, 0)[19])
+    assert "0.25 L logged as water" in card and "today-water" in card

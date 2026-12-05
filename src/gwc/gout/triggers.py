@@ -22,6 +22,9 @@ back over a short window from a moment in time (now, or when a flare started):
 The overall rating is high when any factor is high or two are elevated. This is
 an exposure score from published findings, not a personal prediction: there are
 too few flares to fit one.
+
+Each factor also has a load from 0 to 1 (half at its "elevated" cut-off, full at
+"high"), for drawing the trigger side of the Today card against protection.
 """
 
 import statistics
@@ -34,7 +37,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from gwc.analysis.trend import daily_weighins, weight_trend
-from gwc.db.models import Activity, FoodLog, GoutFlare, ManualActivity
+from gwc.db.models import Activity, FoodLog, GoutFlare, ManualActivity, WaterLog
+from gwc.gout import protection, water
 from gwc.gout.profiles import Exposure, ProfileBook
 from gwc.prefs import get_pref
 
@@ -74,6 +78,8 @@ class Factor:
     text: str
     level: Level | None  # None: not enough data
     detail: str | None = None
+    short: str | None = None  # the value in a few characters, e.g. "915 mg"
+    load: float = 0.0  # 0–1: 0.5 at the elevated cut-off, 1 at high
 
 
 @dataclass(frozen=True)
@@ -93,6 +99,12 @@ class Report:
     sources: list[Source]  # biggest purine and alcohol contributors
     unestimated: int  # entries in the windows with no estimate yet
     logged: bool  # anything logged in the purine window
+
+    @property
+    def load(self) -> float:
+        """0–1 for the Today card: the biggest factor, plus half the next one."""
+        loads = sorted((f.load for f in self.factors), reverse=True) + [0.0, 0.0]
+        return min(1.0, loads[0] + 0.5 * loads[1])
 
     @property
     def level(self) -> Level:
@@ -138,6 +150,17 @@ def weighted_purines(x: Exposure) -> float:
     return x.animal_purine_mg + PLANT_WEIGHT * x.plant_purine_mg
 
 
+def _load(value: float, elevated: float, high: float | None = None) -> float:
+    """0 at nothing, 0.5 at the elevated cut-off, 1 at high (0.75 without one)."""
+    if value <= 0:
+        return 0.0
+    if value < elevated:
+        return 0.5 * value / elevated
+    if high is None:
+        return 0.5 + 0.25 * min(1.0, (value - elevated) / elevated)
+    return 0.5 + 0.5 * min(1.0, (value - elevated) / (high - elevated))
+
+
 def _rate(value: float, elevated: float, high: float | None = None) -> Level:
     if high is not None and value >= high:
         return Level.HIGH
@@ -169,6 +192,7 @@ def food_factors(window: Window, at: datetime) -> tuple[list[Factor], bool]:
         purine_text += f" ({p.animal_purine_mg:,.0f} from meat & seafood)"
     drinks = d.drinks
     sweet_text = f"{d.sweet_sugar_g:,.0f} g sugar" if d.sweet_sugar_g else "None"
+    weighted = weighted_purines(p)
     return [
         Factor(
             "purines",
@@ -176,8 +200,10 @@ def food_factors(window: Window, at: datetime) -> tuple[list[Factor], bool]:
             "last 48 h",
             p.purine_mg,
             purine_text,
-            _rate(weighted_purines(p), PURINE_ELEVATED, PURINE_HIGH),
+            _rate(weighted, PURINE_ELEVATED, PURINE_HIGH),
             _missing_note(p_missing),
+            f"{p.purine_mg:,.0f} mg",
+            _load(weighted, PURINE_ELEVATED, PURINE_HIGH),
         ),
         Factor(
             "alcohol",
@@ -187,6 +213,8 @@ def food_factors(window: Window, at: datetime) -> tuple[list[Factor], bool]:
             "None" if not drinks else f"{drinks:.1f} drink{'' if round(drinks, 1) == 1 else 's'}",
             _rate(drinks, DRINKS_ELEVATED, DRINKS_HIGH),
             _missing_note(d_missing),
+            f"{drinks:.1f}",
+            _load(drinks, DRINKS_ELEVATED, DRINKS_HIGH),
         ),
         Factor(
             "sweet",
@@ -196,6 +224,8 @@ def food_factors(window: Window, at: datetime) -> tuple[list[Factor], bool]:
             sweet_text,
             _rate(d.sweet_sugar_g, SWEET_ELEVATED),
             _missing_note(d_missing),
+            f"{d.sweet_sugar_g:,.0f} g",
+            _load(d.sweet_sugar_g, SWEET_ELEVATED),
         ),
     ], True
 
@@ -219,6 +249,8 @@ def exercise_factor(s: Session, tz: ZoneInfo, at: datetime) -> Factor:
         float(len(hard)),
         text,
         Level.ELEVATED if hard else Level.LOW,
+        short=f"{len(hard)} hard" if hard else "None",
+        load=0.5 if hard else 0.0,
     )
 
 
@@ -232,13 +264,15 @@ def weight_factor(s: Session, tz: ZoneInfo, at: datetime) -> Factor:
     recent = [w for w in weighins if w.day > day - timedelta(days=PACE_DAYS)]
     parts: list[str] = []
     levels: list[Level] = []
-    pace = None
+    loads: list[float] = []
+    pace = deficit = None
     trend = {p.day: p.trend_kg for p in weight_trend(weighins, alpha, day)}
     then = trend.get(day - timedelta(days=PACE_DAYS))
     if len(recent) >= MIN_WEIGHINS and then and day in trend:
         pace = (then - trend[day]) / then * 100 / (PACE_DAYS / 7)
         parts.append(f"losing {pace:.1f}% a week" if pace > 0 else "not losing")
         levels.append(_rate(pace, PACE_ELEVATED, PACE_HIGH))
+        loads.append(_load(pace, PACE_ELEVATED, PACE_HIGH))
     snap = build_snapshot(s, tz, at)
     burn = snap.chosen.kcal
     # Actual eating, sick days included: fasting while ill is itself a trigger.
@@ -248,11 +282,25 @@ def weight_factor(s: Session, tz: ZoneInfo, at: datetime) -> Factor:
         if deficit > 0:
             parts.append(f"eating {deficit:.0%} under your burn")
         levels.append(_rate(deficit, DEFICIT_ELEVATED, DEFICIT_HIGH))
+        loads.append(_load(deficit, DEFICIT_ELEVATED, DEFICIT_HIGH))
     if not levels:
         return Factor("weight", "Weight loss", "last 1–2 weeks", None, "Not enough data", None)
     text = "; ".join(parts) or "Eating about what you burn"
+    if pace is not None and pace > 0:
+        short = f"{pace:.1f}%/wk"
+    elif deficit is not None and deficit > 0:
+        short = f"{deficit:.0%} under"
+    else:
+        short = "None"
     return Factor(
-        "weight", "Weight loss", "last 1–2 weeks", pace, text[0].upper() + text[1:], max(levels)
+        "weight",
+        "Weight loss",
+        "last 1–2 weeks",
+        pace,
+        text[0].upper() + text[1:],
+        max(levels),
+        short=short,
+        load=max(loads),
     )
 
 
@@ -292,6 +340,17 @@ class Lookback:
     report: Report
     typical: dict[str, float]  # factor key -> median on comparison days
     samples: int  # comparison days with food logged
+    # Protective amounts in the 24 hours before (protection.KEYS), and their medians.
+    protect: dict[str, float] = field(default_factory=dict)
+    protect_typical: dict[str, float] = field(default_factory=dict)
+
+
+def protect_values(window: Window, glasses: list[WaterLog], at: datetime) -> dict[str, float]:
+    """Protective amounts in the 24 hours before `at`."""
+    start = at - timedelta(hours=DRINK_HOURS)
+    x, _missing = _sum(window.between(start, at))
+    ml = sum(w.ml for w in glasses if start <= w.drunk_at < at)
+    return protection.window_values(x, ml)
 
 
 def _quiet(at: datetime, flares: list[GoutFlare]) -> bool:
@@ -314,7 +373,9 @@ def lookback(s: Session, tz: ZoneInfo, flare: GoutFlare, flares: list[GoutFlare]
     rep = report(s, tz, at, book)
     span_start = at - timedelta(days=max(TYPICAL_DAYS) + 2)
     window = load_window(s, span_start, at, book)
+    glasses = water.between(s, span_start, at)
     values: dict[str, list[float]] = {}
+    protect: dict[str, list[float]] = {}
     samples = 0
     for k in TYPICAL_DAYS:
         t = at - timedelta(days=k)
@@ -327,5 +388,14 @@ def lookback(s: Session, tz: ZoneInfo, flare: GoutFlare, flares: list[GoutFlare]
         for f in factors:
             if f.value is not None:
                 values.setdefault(f.key, []).append(f.value)
+        for key, v in protect_values(window, glasses, t).items():
+            protect.setdefault(key, []).append(v)
     typical = {key: statistics.median(v) for key, v in values.items() if v}
-    return Lookback(flare.id, rep, typical, samples)
+    return Lookback(
+        flare.id,
+        rep,
+        typical,
+        samples,
+        protect_values(window, glasses, at),
+        {key: statistics.median(v) for key, v in protect.items() if v},
+    )

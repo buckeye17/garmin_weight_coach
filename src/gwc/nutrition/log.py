@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from gwc.analysis.food_day import FoodDays
 from gwc.db.models import Food, FoodDayStatus, FoodLog, GoutProfile, LogSource
-from gwc.gout.profiles import save_profile
+from gwc.gout.profiles import PROTECT_KEYS, save_profile
 from gwc.nutrition.foods import (
     RECIPE_LABEL,
     RECIPE_UNIT,
@@ -188,6 +188,9 @@ def repeat_entry(s: Session, entry_id: int, *, eaten_at: datetime, tz: str) -> F
             sweet_drink=profile.sweet_drink,
             source=profile.source,
             note=profile.note,
+            protect=None
+            if profile.fluid_ml is None
+            else {k: getattr(profile, k) for k in PROTECT_KEYS},
         )
     return repeat
 

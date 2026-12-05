@@ -114,6 +114,7 @@ def parse_activities(payload: list[dict[str, Any]] | None) -> list[dict[str, Any
                 "distance_m": a.get("distance"),
                 "kcal": a.get("calories"),
                 "avg_hr": round(avg_hr) if avg_hr is not None else None,
+                "water_ml": a.get("waterEstimated") or None,
             }
         )
     return rows

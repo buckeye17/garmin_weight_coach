@@ -269,7 +269,9 @@ def test_analysis_callbacks_render_empty(app, isolated_settings):
     upgrade()
     out = projection.render(None)
     assert out[1] == "—" and out[10] is None
-    assert len(trends.render("90", None)) == 7
+    out = trends.render("90", None)
+    assert len(out) == 8
+    assert "Before your flares" in str(out[-1]) and "gwc-cal-cell" in str(out[-1])
 
 
 def test_log_library_sort(app, isolated_settings):

@@ -1,10 +1,12 @@
-"""Claude estimates purines, alcohol and sweet-drink status for foods that lack them.
+"""Claude estimates purines, alcohol, sweet-drink status and protective values (fluids,
+low-fat dairy, coffee, cherries, vitamin C) for foods that lack them.
 
 Runs in the background: every few minutes from the scheduler, and on demand from
 the Gout page. It covers the library (recipes through their ingredients) and
 anything logged in the last `LOOKBACK_DAYS`, including one-off entries that
 aren't in the library. Estimates are marked "ai"; the user's own numbers
-("manual") are never overwritten.
+("manual") are never overwritten. Profiles from before the protective values were
+added get just those filled in, so their purines don't change under the user.
 """
 
 import dataclasses
@@ -20,10 +22,10 @@ from sqlalchemy.orm import Session
 from gwc.coach.jobs import Job, get_jobs
 from gwc.coach.llm import LLMError, LLMRequest, get_backend
 from gwc.coach.settings import feature_config
-from gwc.db.models import Food, FoodLog, FoodSource
+from gwc.db.models import Food, FoodLog, FoodSource, GoutProfile
 from gwc.db.session import session_scope
 from gwc.db.types import utcnow
-from gwc.gout.profiles import ProfileBook, save_profile
+from gwc.gout.profiles import PROTECT_KEYS, ProfileBook, save_profile, set_protect
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +55,19 @@ dishes, split by ingredient.
 - sweet_drink: true only for sugar-sweetened drinks (regular soda, sweet tea, \
 lemonade, energy and sports drinks, sweetened coffee drinks) and fruit juice. False \
 for diet or zero-sugar drinks, plain milk, and solid foods.
+- fluid_ml: ml of non-alcoholic drink per 100 g: about 100 for water, coffee, tea, \
+milk, soda, juice, sports drinks and shakes; about 85-90 for soups and broths; 0 for \
+solid foods (even watery fruit) and for beer, wine, spirits and cocktails.
+- lowfat_dairy_g: grams of low-fat or fat-free milk or yogurt per 100 g (skim, 1% and \
+2% milk; low-fat, fat-free, Greek or protein yogurt; kefir). 0 for whole milk, cheese, \
+butter, cream, ice cream and plant milks. For mixed items, only that part.
+- coffee_ml: ml of brewed coffee or espresso, caffeinated or decaf, per 100 g (a latte \
+is about 30, the rest is milk). 0 for anything else.
+- cherry_g: grams of cherries or cherry juice per 100 g (tart cherry concentrate counts \
+6 g per g). 0 for anything else.
+- vitamin_c_mg: vitamin C in mg per 100 g as nutrient tables give it (orange about 53, \
+strawberries about 59, bell pepper 80-130, broccoli about 90, potato 10-20, meat, \
+dairy and grains about 0). For a supplement, the label amount per 100 g of product.
 - note: a few words on what the estimate is based on.
 
 Judge what each item is from its name, brand, amount and nutrients. When unsure, give \
@@ -72,6 +87,7 @@ SCHEMA: dict[str, Any] = {
                     "animal_purine_mg": {"type": "number"},
                     "alcohol_g": {"type": "number"},
                     "sweet_drink": {"type": "boolean"},
+                    **{k: {"type": "number"} for k in PROTECT_KEYS},
                     "note": {"type": "string"},
                 },
                 "required": [
@@ -80,6 +96,7 @@ SCHEMA: dict[str, Any] = {
                     "animal_purine_mg",
                     "alcohol_g",
                     "sweet_drink",
+                    *PROTECT_KEYS,
                     "note",
                 ],
                 "additionalProperties": False,
@@ -123,6 +140,11 @@ def _describe_entry(entry: FoodLog) -> dict[str, Any]:
     return item
 
 
+def _needs(row: GoutProfile | None) -> bool:
+    """No profile yet, or one from before the protective values."""
+    return row is None or row.fluid_ml is None
+
+
 def pending(s: Session, now: datetime) -> list[dict[str, Any]]:
     """Foods and one-off entries that need an estimate, described for Claude."""
     book = ProfileBook(s)
@@ -143,7 +165,11 @@ def pending(s: Session, now: datetime) -> list[dict[str, Any]]:
             continue
         seen.add(food_id)
         food = s.get(Food, food_id)
-        if food is None or food_id in book.by_food:
+        if food is None:
+            continue
+        if food_id in book.by_food:
+            if _needs(book.by_food[food_id]):
+                wanted[food_id] = food  # protective values only
             continue
         if food.source is FoodSource.RECIPE:
             queue.extend(item.ingredient_id for item in food.recipe_items)
@@ -155,7 +181,7 @@ def pending(s: Session, now: datetime) -> list[dict[str, Any]]:
         .where(FoodLog.eaten_at >= since, FoodLog.food_id.is_(None), FoodLog.grams > 0)
         .order_by(FoodLog.eaten_at.desc())
     )
-    items += [_describe_entry(e) for e in entries if e.id not in book.by_log]
+    items += [_describe_entry(e) for e in entries if _needs(book.by_log.get(e.id))]
     return items
 
 
@@ -187,6 +213,21 @@ def _save(s: Session, row: dict[str, Any], wanted: set[str]) -> bool:
         return False
     if kind == "entry" and s.get(FoodLog, int(raw_id)) is None:
         return False
+    protect = {k: row.get(k) for k in PROTECT_KEYS}
+    existing = s.scalars(
+        select(GoutProfile).where(
+            GoutProfile.food_id == int(raw_id)
+            if kind == "food"
+            else GoutProfile.food_log_id == int(raw_id)
+        )
+    ).first()
+    if existing is not None:
+        # Saved meanwhile, or from before the protective values: fill in only those.
+        if not _needs(existing):
+            return False
+        set_protect(existing, protect)
+        s.flush()
+        return True
     save_profile(
         s,
         **target,
@@ -196,6 +237,7 @@ def _save(s: Session, row: dict[str, Any], wanted: set[str]) -> bool:
         sweet_drink=bool(row.get("sweet_drink")),
         source="ai",
         note=str(row.get("note") or "") or None,
+        protect=protect,
     )
     return True
 
@@ -212,11 +254,10 @@ def estimate_pending(job: Job | None = None, limit: int = MAX_PER_RUN) -> int:
         rows = _ask(batch)
         wanted = {item["key"] for item in batch}
         with session_scope() as s:
-            # Manual profiles saved meanwhile win: skip anything that now has one.
-            book = ProfileBook(s)
-            taken = {f"food:{i}" for i in book.by_food} | {f"entry:{i}" for i in book.by_log}
+            # Profiles saved meanwhile (the user's own) keep their numbers: _save only
+            # fills in what they lack.
             for row in rows:
-                if _save(s, row, wanted - taken):
+                if _save(s, row, wanted):
                     saved += 1
                     wanted.discard(str(row["key"]))
     return saved

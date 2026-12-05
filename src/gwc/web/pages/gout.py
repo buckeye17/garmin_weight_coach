@@ -1,9 +1,10 @@
-"""Gout: trigger load right now, the current flare day by day, and past flares.
+"""Gout: triggers against protection right now, the last 48 hours on one clock, the
+current flare day by day, and past flares.
 
 Each flare records when it started, where, and how bad each day was (1–5, with
 anything taken for it; an unrated day counts as the day before). Past flares show
 the 48 hours before them next to the same hours on ordinary days. Purine numbers
-are Claude's estimates; tap a source to correct one.
+are Claude's estimates; tap a source or a timeline mark to correct one.
 """
 
 from datetime import date, timedelta
@@ -12,12 +13,14 @@ import dash
 import dash_mantine_components as dmc
 from dash import ALL, Input, Output, State, callback, ctx, dcc, no_update
 from dash.exceptions import PreventUpdate
+from sqlalchemy import select
 
+from gwc.analysis.food_day import current_food_day
 from gwc.analysis.units import food_unit
 from gwc.coach.jobs import get_jobs
-from gwc.db.models import FoodLog
+from gwc.db.models import Activity, FoodLog
 from gwc.db.session import session_scope
-from gwc.gout import estimate, flares, profiles, triggers
+from gwc.gout import estimate, flares, profiles, protection, triggers, water
 from gwc.web.components.common import (
     card,
     fmt_clock,
@@ -33,23 +36,24 @@ from gwc.web.components.common import (
 from gwc.web.components.gout_panels import (
     assumed_note,
     day_entry,
-    factor_row,
     flare_summary,
     flare_tips,
     flare_title,
     level_badge,
     lookback_panel,
+    outlook,
     severity_badge,
     severity_data,
     severity_guide,
     sources_list,
+    timeline,
 )
 from gwc.web.format import fmt_day
 
 POLL_MS = 1500
 DISCLAIMER = (
-    "A rough guide from published studies of what precedes flares, not a prediction "
-    "or medical advice. Purines are Claude's estimates."
+    "A rough guide from published studies of what precedes and prevents flares, not a "
+    "prediction or medical advice. Purines and protective values are Claude's estimates."
 )
 
 
@@ -199,14 +203,24 @@ def layout(**_kwargs):
 # --------------------------------------------------------------------------- render
 
 
-def _trigger_panel(report: triggers.Report, today: date, waiting: int, job) -> list:
+def _trigger_panel(report: triggers.Report, prot, clock, today: date, waiting: int, job) -> list:
     children: list = [
         dmc.Group(
-            [dmc.Title("Trigger load right now", order=5), level_badge(report.level)],
+            [dmc.Title("Right now", order=5), level_badge(report.level)],
             justify="space-between",
             align="center",
         ),
-        *[factor_row(f) for f in report.factors],
+        *outlook(report, prot, prefix="gout", live=True),
+        dmc.Divider(),
+        dmc.Group(
+            [
+                dmc.Text("Last 48 hours", size="sm", fw=500),
+                dmc.Text("Tap a mark to correct it", size="xs", c="dimmed"),
+            ],
+            justify="space-between",
+            align="baseline",
+        ),
+        clock,
     ]
     if report.sources:
         children += [
@@ -458,14 +472,31 @@ def render(_changed):
     zone, at = tz(), now()
     today = at.astimezone(zone).date()
     with session_scope() as s:
-        report = triggers.report(s, zone, at)
+        book = profiles.ProfileBook(s)
+        report = triggers.report(s, zone, at, book)
+        prot = protection.for_day(s, zone, current_food_day(s, zone, at), book)
+        start = at - timedelta(hours=triggers.PURINE_HOURS)
+        clock = timeline(
+            triggers.load_window(s, start, at, book).rows,
+            water.between(s, start, at),
+            list(
+                s.scalars(
+                    select(Activity)
+                    .where(Activity.start_at >= start, Activity.start_at < at)
+                    .order_by(Activity.start_at)
+                )
+            ),
+            start,
+            at,
+            zone,
+        )
         all_flares = flares.list_flares(s)
         active = next((f for f in all_flares if f.ended_on is None), None)
         lookbacks = {f.id: triggers.lookback(s, zone, f, all_flares) for f in all_flares}
         waiting = len(estimate.pending(s, at))
         job = next(iter(get_jobs().running("gout")), None)
         return (
-            _trigger_panel(report, today, waiting, job),
+            _trigger_panel(report, prot, clock, today, waiting, job),
             _active_panel(active, lookbacks.get(active.id) if active else None, today),
             _history_panel([f for f in all_flares if f.ended_on is not None], lookbacks, today),
         )
@@ -500,6 +531,24 @@ def poll_estimate(_n, job_id, changed):
     if job is not None and job.running:
         return False, (changed or 0) + 1  # re-render to show progress
     return True, (changed or 0) + 1
+
+
+# --------------------------------------------------------------------------- water
+
+
+@callback(
+    Output("gout-changed", "data", allow_duplicate=True),
+    Input({"type": "gout-water", "ml": ALL}, "n_clicks"),
+    State("gout-changed", "data"),
+    prevent_initial_call=True,
+)
+def add_water(_clicks, changed):
+    clicked = triggered_click()
+    if clicked is None:
+        raise PreventUpdate
+    with session_scope() as s:
+        water.tap(s, tz(), now(), int(clicked["ml"]))
+    return (changed or 0) + 1
 
 
 # --------------------------------------------------------------------------- flares
@@ -792,9 +841,10 @@ def rate_day(_values, changed):
     Output("prof-source", "children"),
     Output("prof-error", "children", allow_duplicate=True),
     Input({"type": "gout-src", "index": ALL}, "n_clicks"),
+    Input({"type": "gout-mark", "index": ALL, "lane": ALL}, "n_clicks"),
     prevent_initial_call=True,
 )
-def open_profile(_clicks):
+def open_profile(_clicks, _marks):
     clicked = triggered_click()
     if clicked is None:
         raise PreventUpdate
@@ -824,6 +874,8 @@ def open_profile(_clicks):
                 p.source, "Worked out from the recipe's ingredients"
             )
             source = f"{origin}" + (f": {p.note}" if p.note and p.source == "ai" else "")
+            if x is not None and (helps := protection.summary(x)):
+                source += f" Counts toward protection: {helps}."
         return (
             True,
             entry.id,
