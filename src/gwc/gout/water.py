@@ -7,10 +7,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from gwc.analysis.food_day import current_food_day, food_days_around
+from gwc.analysis.units import ML_PER_FL_OZ
 from gwc.db.models import WaterLog
 
 MAX_ML = 4000.0  # one entry: a gallon fits
-FL_OZ_ML = 29.5735295625  # US fluid ounce
+FL_OZ_ML = ML_PER_FL_OZ
 QUICK_OZ = (8, 16, 32)  # the quick-add buttons
 # Units the custom dialog offers: label -> ml (US measures).
 UNITS = {

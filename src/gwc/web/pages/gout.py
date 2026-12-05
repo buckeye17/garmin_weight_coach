@@ -16,7 +16,7 @@ from dash.exceptions import PreventUpdate
 from sqlalchemy import select
 
 from gwc.analysis.food_day import current_food_day
-from gwc.analysis.units import food_unit
+from gwc.analysis.units import ML_PER_FL_OZ, fluid_oz, food_unit
 from gwc.coach.jobs import get_jobs
 from gwc.db.models import Activity, FoodLog
 from gwc.db.session import session_scope
@@ -142,7 +142,16 @@ PROTECT_INPUTS = (
 )
 
 
+def _protect_inputs(oz: bool) -> tuple:
+    """PROTECT_INPUTS with fluids in fl oz when that's the setting."""
+    if not oz:
+        return PROTECT_INPUTS
+    fluid = ("prof-fluid", "Fluids (fl oz)", "", 1, "fluid_ml", ML_PER_FL_OZ)
+    return (fluid, *PROTECT_INPUTS[1:])
+
+
 def _profile_modal() -> dmc.Modal:
+
     def number(id: str, label: str, suffix: str, step: float | None = None) -> dmc.NumberInput:
         return dmc.NumberInput(
             id=id,
@@ -173,12 +182,7 @@ def _profile_modal() -> dmc.Modal:
                     cols=2,
                     spacing="xs",
                 ),
-                dmc.Text(
-                    "Fluids are non-alcoholic drinks and soup. Low-fat dairy is milk or "
-                    "yogurt; a cup is 240 ml. A serving of cherries is about 10–12.",
-                    size="xs",
-                    c="dimmed",
-                ),
+                dmc.Text(id="prof-protect-note", size="xs", c="dimmed"),
                 dmc.Text(id="prof-scope", size="xs", c="dimmed"),
                 dmc.Text(id="prof-source", size="xs", c="dimmed"),
                 dmc.Text(id="prof-error", c="red", size="sm"),
@@ -856,6 +860,9 @@ def rate_day(_values, changed):
     Output("prof-alcohol", "value"),
     Output("prof-sweet", "checked"),
     *[Output(i, "value") for i, *_ in PROTECT_INPUTS],
+    Output("prof-fluid", "label"),
+    Output("prof-fluid", "step"),
+    Output("prof-protect-note", "children"),
     Output("prof-scope", "children"),
     Output("prof-source", "children"),
     Output("prof-error", "children", allow_duplicate=True),
@@ -897,10 +904,12 @@ def open_profile(_clicks, _marks):
                 source += (
                     " Protection isn't estimated yet; leave it blank to let Claude fill it in."
                 )
+        oz = fluid_oz(s)
+        inputs = _protect_inputs(oz)
         known = x is not None and p is not None and p.protect_known
         protect = [
-            round(getattr(x, col) / per, 2 if per > 1 else 1) if known else None
-            for *_, col, per in PROTECT_INPUTS
+            round(getattr(x, col) / per, 2 if step < 1 else 1) if known else None
+            for *_, step, col, per in inputs
         ]
         return (
             True,
@@ -912,6 +921,10 @@ def open_profile(_clicks, _marks):
             round(x.alcohol_g, 1) if x else None,
             bool(p and p.sweet_drink),
             *protect,
+            inputs[0][1],
+            inputs[0][3],
+            "Fluids are non-alcoholic drinks and soup. Low-fat dairy is milk or yogurt; a "
+            f"cup is {'8 fl oz' if oz else '240 ml'}. A serving of cherries is about 10–12.",
             scope,
             source,
             "",
@@ -946,7 +959,8 @@ def save_profile(clicks, entry_id, purine, animal, alcohol, sweet, *rest):
     if any(v not in (None, "") for v in amounts):
         # All blank keeps what the entry has (or leaves it for Claude to estimate).
         protect = {
-            col: num(v) * per for (*_, col, per), v in zip(PROTECT_INPUTS, amounts, strict=True)
+            col: num(v) * per
+            for (*_, col, per), v in zip(_protect_inputs(fluid_oz()), amounts, strict=True)
         }
     with session_scope() as s:
         try:

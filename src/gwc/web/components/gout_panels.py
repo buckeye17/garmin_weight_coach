@@ -9,6 +9,7 @@ import dash_mantine_components as dmc
 from dash import ALL, Input, Output, State, callback, html, no_update
 from dash.exceptions import PreventUpdate
 
+from gwc.analysis.units import fluid_oz, fmt_fluid
 from gwc.db.models import Activity, FoodLog, GoutDay, GoutFlare, WaterLog
 from gwc.db.session import session_scope
 from gwc.gout import flares, protection, water
@@ -563,10 +564,12 @@ def outlook(report: Report, prot: Protection, *, prefix: str, live: bool) -> lis
         ]
     notes = []
     if prot.water_ml:
-        notes.append(f"{prot.water_ml / 1000:.2f} L logged as water; other drinks count too.")
+        notes.append(
+            f"{fmt_fluid(prot.water_ml, prot.oz)} logged as water; other drinks count too."
+        )
     if prot.sweat_ml:
         notes.append(
-            f"The fluid goal includes {prot.sweat_ml / 1000:.1f} L for workouts "
+            f"The fluid goal includes {fmt_fluid(prot.sweat_ml, prot.oz)} for workouts "
             "(Garmin's sweat estimate)."
         )
     if prot.unknown:
@@ -749,6 +752,7 @@ def timeline(
     def when(e: FoodLog) -> str:
         return f"{e.eaten_at.astimezone(zone):%a %-I:%M %p}"
 
+    oz = fluid_oz()
     estimated = [(e, x) for e, x in rows if x is not None]
     top = max((x.purine_mg for _e, x in estimated), default=0.0) or 1.0
     purine, alcohol, sweet, fluids, protect = [], [], [], [], []
@@ -797,7 +801,7 @@ def timeline(
                 _mark(
                     e.id,
                     "fluids",
-                    f"{when(e)} · {e.description} · {x.fluid_ml:,.0f} ml",
+                    f"{when(e)} · {e.description} · {fmt_fluid(x.fluid_ml, oz)}",
                     _tick(left, x.fluid_ml, "var(--mantine-color-blue-3)"),
                 )
             )
@@ -806,7 +810,7 @@ def timeline(
                 _mark(
                     e.id,
                     "protect",
-                    f"{when(e)} · {e.description} · {protection.summary(x)}",
+                    f"{when(e)} · {e.description} · {protection.summary(x, oz)}",
                     {
                         "left": left,
                         "top": "6px",
@@ -823,7 +827,7 @@ def timeline(
     for w in glasses:
         fluids.append(
             html.Div(
-                title=f"{w.drunk_at.astimezone(zone):%a %-I:%M %p} · {w.ml:,.0f} ml water",
+                title=f"{w.drunk_at.astimezone(zone):%a %-I:%M %p} · {fmt_fluid(w.ml, oz)} water",
                 style={
                     "position": "absolute",
                     **_tick(f"{_pct(w.drunk_at, start, end):.2f}%", w.ml, PROTECT_VAR),

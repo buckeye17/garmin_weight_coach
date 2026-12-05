@@ -26,6 +26,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from gwc.analysis.food_day import FoodDays
+from gwc.analysis.units import fluid_oz, fmt_fluid
 from gwc.db.models import Activity, FoodLog, WaterLog
 from gwc.gout.profiles import Exposure, ProfileBook
 from gwc.nutrition import log
@@ -81,8 +82,8 @@ class Protector:
     label: str
     value: float  # ml, servings, cups or mg
     goal: float | None  # None: counts only when you have some (coffee, or no goal set)
-    text: str  # e.g. "1.6 L"
-    goal_text: str  # e.g. "goal 3.0 L"
+    text: str  # e.g. "54 fl oz" or "1.6 L"
+    goal_text: str  # e.g. "goal 85 fl oz"
 
     @property
     def counts(self) -> bool:
@@ -107,6 +108,7 @@ class Protection:
     sweat_ml: float  # Garmin's estimate for the day's workouts
     unknown: int  # entries whose protective values aren't estimated yet
     logged: bool  # any food or water logged
+    oz: bool = False  # fluids in fl oz rather than ml and L
 
     @property
     def score(self) -> float:
@@ -118,11 +120,11 @@ class Protection:
         return next(p for p in self.protectors if p.key == key)
 
     def gaps(self) -> list[str]:
-        """What's short of its goal, most important first: e.g. "1.4 L of fluids"."""
+        """What's short of its goal, most important first: e.g. "47 fl oz of fluids"."""
         out = []
         f = self.get("fluids")
         if f.goal and f.goal - f.value >= 50:
-            out.append(f"{(f.goal - f.value) / 1000:.1f} L of fluids")
+            out.append(f"{fmt_fluid(f.goal - f.value, self.oz)} of fluids")
         d = self.get("dairy")
         if d.goal and d.value < d.goal - 0.25:
             n = d.goal - d.value
@@ -155,9 +157,10 @@ def window_values(x: Exposure, water_ml: float) -> dict[str, float]:
     }
 
 
-def fmt_value(key: str, value: float) -> str:
+def fmt_value(key: str, value: float, oz: bool | None = None) -> str:
+    """One protector's amount; fluids in the setting's unit (`oz` None reads it)."""
     if key == "fluids":
-        return f"{value / 1000:.1f} L"
+        return fmt_fluid(value, oz)
     if key == "vitamin_c":
         return f"{value:,.0f} mg"
     if key == "coffee":
@@ -167,7 +170,13 @@ def fmt_value(key: str, value: float) -> str:
 
 
 def build(
-    x: Exposure, water_ml: float, sweat_ml: float, goals: Goals, unknown: int, logged: bool
+    x: Exposure,
+    water_ml: float,
+    sweat_ml: float,
+    goals: Goals,
+    unknown: int,
+    logged: bool,
+    oz: bool = False,
 ) -> Protection:
     v = window_values(x, water_ml)
     # A goal of 0 is no goal: like coffee, it counts only when you have some.
@@ -184,8 +193,8 @@ def build(
                 "Fluids",
                 v["fluids"],
                 fluid_goal,
-                fmt_value("fluids", v["fluids"]),
-                f"goal {fluid_goal / 1000:.1f} L" if fluid_goal else NO_GOAL,
+                fmt_value("fluids", v["fluids"], oz),
+                f"goal {fmt_fluid(fluid_goal, oz)}" if fluid_goal else NO_GOAL,
             ),
             Protector(
                 "dairy",
@@ -226,6 +235,7 @@ def build(
         sweat_ml,
         unknown,
         logged,
+        oz,
     )
 
 
@@ -247,6 +257,7 @@ def daily(
     """Protection for every food day from `start` through `end`."""
     book = book or ProfileBook(s)
     goals = Goals.load(s)
+    oz = fluid_oz(s)
     fd = FoodDays.load(s, tz, start, end)
     lo, hi = fd.start_of(start), fd.end_of(end)[0]
     entries = log.entries_by_day(s, start, end, fd)
@@ -270,6 +281,7 @@ def daily(
             goals,
             unknown,
             bool(rows) or day in water,
+            oz,
         )
         day = date.fromordinal(day.toordinal() + 1)
     return out
@@ -279,7 +291,7 @@ def for_day(s: Session, tz: ZoneInfo, day: date, book: ProfileBook | None = None
     return daily(s, tz, day, day, book)[day]
 
 
-def summary(x: Exposure) -> str:
+def summary(x: Exposure, oz: bool | None = None) -> str:
     """What an entry adds toward protection, e.g. "1 cup low-fat dairy · 80 mg vitamin C"."""
     parts = []
     if x.dairy_servings >= 0.05:
@@ -291,5 +303,5 @@ def summary(x: Exposure) -> str:
     if x.vitamin_c_mg >= 1:
         parts.append(f"{x.vitamin_c_mg:,.0f} mg vitamin C")
     if x.fluid_ml >= 1:
-        parts.append(f"{x.fluid_ml:,.0f} ml fluids")
+        parts.append(f"{fmt_fluid(x.fluid_ml, oz)} fluids")
     return " · ".join(parts)

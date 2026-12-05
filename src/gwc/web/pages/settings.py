@@ -14,7 +14,16 @@ from gwc.analysis.targets import (
     set_goal,
     set_manual_targets,
 )
-from gwc.analysis.units import food_unit, kg_to, set_units, to_kg, weight_unit
+from gwc.analysis.units import (
+    ML_PER_FL_OZ,
+    fluid_oz,
+    food_unit,
+    kg_to,
+    set_fluid_unit,
+    set_units,
+    to_kg,
+    weight_unit,
+)
 from gwc.db.models import SyncKind, SyncStatus
 from gwc.db.session import session_scope
 from gwc.db.types import utcnow
@@ -229,6 +238,13 @@ def _prefs_card() -> dmc.Card:
                     ],
                     justify="space-between",
                 ),
+                dmc.Group(
+                    [
+                        dmc.Text("Drinks and water", size="sm", c="dimmed"),
+                        dmc.SegmentedControl(id="pref-fluid-unit", data=["fl oz", "ml"], size="xs"),
+                    ],
+                    justify="space-between",
+                ),
                 dmc.NumberInput(
                     id="pref-fallback-hour",
                     label="Food day ends at (if Garmin has no sleep)",
@@ -285,9 +301,9 @@ def _gout_card() -> dmc.Card:
                     [
                         goal(
                             "gout-goal-fluid",
-                            "Fluids (L)",
-                            6,
-                            0.25,
+                            "Fluids",
+                            200,
+                            1,
                             "Plus Garmin's sweat estimate",
                         ),
                         goal(
@@ -728,6 +744,7 @@ def sync_now(_clicks, signal):
 @callback(
     Output("pref-weight-unit", "value"),
     Output("pref-food-unit", "value"),
+    Output("pref-fluid-unit", "value"),
     Output("pref-fallback-hour", "value"),
     Output({"type": "target-input", "key": ALL}, "value"),
     Output("tdee-method", "value"),
@@ -744,6 +761,7 @@ def load_prefs(_):
     return (
         weight_unit(),
         food_unit(),
+        "fl oz" if fluid_oz() else "ml",
         get_pref("food_day_fallback_hour"),
         [targets.get(n.key) for n in NUTRIENTS],
         get_pref(TDEE_METHOD_PREF),
@@ -795,28 +813,44 @@ def load_plan(*_):
     Input("prefs-save", "n_clicks"),
     State("pref-weight-unit", "value"),
     State("pref-food-unit", "value"),
+    State("pref-fluid-unit", "value"),
     State("pref-fallback-hour", "value"),
     State("prefs-saved", "data"),
     prevent_initial_call=True,
 )
-def save_prefs(_clicks, weight, food, hour, saved):
+def save_prefs(_clicks, weight, food, fluid, hour, saved):
     set_units(weight or "lb", food or "g")
+    set_fluid_unit(fluid or "fl oz")
     if hour not in (None, ""):
         set_pref("food_day_fallback_hour", max(0, min(23, int(hour))))
     return "Saved.", (saved or 0) + 1
 
 
+def _fluid_unit() -> tuple[float, str, float, float]:
+    """ml per unit of the fluid goal box, its label, its step and its most."""
+    if fluid_oz():
+        return ML_PER_FL_OZ, "Fluids (fl oz)", 4, 200
+    return 1000.0, "Fluids (L)", 0.25, 6
+
+
 @callback(
     Output("gout-goal-fluid", "value"),
+    Output("gout-goal-fluid", "label"),
+    Output("gout-goal-fluid", "step"),
+    Output("gout-goal-fluid", "max"),
     Output("gout-goal-dairy", "value"),
     Output("gout-goal-vitc", "value"),
     Output("gout-goal-cherry", "value"),
     Input("prefs-load", "data"),
+    Input("prefs-saved", "data"),
 )
-def load_gout_goals(_):
+def load_gout_goals(*_):
+    """The goals, with fluids in fl oz or L to match the drinks setting."""
+    per, label, step, most = _fluid_unit()
     with session_scope() as s:
         g = Goals.load(s)
-    return round(g.fluid_ml / 1000, 2), g.dairy, g.vitamin_c_mg, g.cherries
+    fluid = round(g.fluid_ml / per, 0 if per < 1000 else 2)
+    return fluid, label, step, most, g.dairy, g.vitamin_c_mg, g.cherries
 
 
 @callback(
@@ -832,13 +866,15 @@ def load_gout_goals(_):
     State("gout-goal-cherry", "value"),
     prevent_initial_call=True,
 )
-def save_gout_goals(_clicks, fluid_l, dairy, vitamin_c, cherries):
+def save_gout_goals(_clicks, fluid, dairy, vitamin_c, cherries):
     def num(v) -> float:
         return float(v) if v not in (None, "") else 0.0
 
+    per = _fluid_unit()[0]
     with session_scope() as s:
-        g = Goals(num(fluid_l) * 1000, num(dairy), num(vitamin_c), num(cherries)).save(s)
-    return "Saved.", round(g.fluid_ml / 1000, 2), g.dairy, g.vitamin_c_mg, g.cherries
+        g = Goals(num(fluid) * per, num(dairy), num(vitamin_c), num(cherries)).save(s)
+    fluid = round(g.fluid_ml / per, 0 if per < 1000 else 2)
+    return "Saved.", fluid, g.dairy, g.vitamin_c_mg, g.cherries
 
 
 def _clamp(value, lo: float, hi: float, default: float) -> float:

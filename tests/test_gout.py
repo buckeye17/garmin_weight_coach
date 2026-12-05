@@ -667,7 +667,7 @@ def test_protection_counts_drinks_water_and_sweat(db):
     assert p.get("coffee").text == "2 cups" and p.get("cherries").share == 0
     # Fluids 1,335/3,100, dairy 1/2, coffee met, vitamin C ~0, cherries 0.
     assert p.score == pytest.approx((1335 / 3100 + 0.5 + 1 + 2.4 / 500 + 0) / 5, abs=0.01)
-    assert p.gaps()[:2] == ["1.8 L of fluids", "a cup of low-fat milk or yogurt"]
+    assert p.gaps()[:2] == ["60 fl oz of fluids", "a cup of low-fat milk or yogurt"]
 
 
 def test_coffee_never_counts_against_you(db):
@@ -854,16 +854,18 @@ def test_gout_page_outlook_timeline_and_water(app, db):
         water.tap(s, NY, at, 250)
     assert "Undo" in str(gout.render(0)[0])
     card = str(today.render_day(None, 0)[19])
-    assert "0.25 L logged as water" in card and "today-water" in card
+    assert "8 fl oz logged as water" in card and "today-water" in card
 
 
 def test_goals_save_clamps_and_zero_means_no_goal(app, db):
+    from gwc.analysis.units import set_fluid_unit
     from gwc.gout import protection
     from gwc.web.pages import settings
 
+    set_fluid_unit("ml")  # the goal box is then in litres
     out = settings.save_gout_goals(1, 3, 0, 9000, "")
     assert out == ("Saved.", 3.0, 0.0, 2000.0, 0.0)
-    assert settings.load_gout_goals(0) == (3.0, 0.0, 2000.0, 0.0)
+    assert settings.load_gout_goals(0) == (3.0, "Fluids (L)", 0.25, 6, 0.0, 2000.0, 0.0)
     with session_scope() as s:
         yogurt, _coffee, _cola = _drinks(s)
         entry(s, yogurt, 240, NOW - timedelta(hours=1))
@@ -877,7 +879,10 @@ def test_goals_save_clamps_and_zero_means_no_goal(app, db):
 
 
 def test_dialog_edits_protection_per_portion(app, db):
+    from gwc.analysis.units import set_fluid_unit
     from gwc.web.pages import gout
+
+    set_fluid_unit("ml")
 
     with session_scope() as s:
         juice = food(s, "Tart cherry juice")
@@ -901,3 +906,41 @@ def test_dialog_edits_protection_per_portion(app, db):
     gout.save_profile(1, ids[1], 40, 20, 0, False, None, None, None, None, None, 0)
     with session_scope() as s:
         assert [i["key"] for i in estimate.pending(s, NOW)] == [f"entry:{ids[1]}"]
+
+
+def test_fluids_in_fl_oz_by_default(app, db):
+    from gwc.analysis.units import set_fluid_unit
+    from gwc.gout import protection
+    from gwc.web.pages import gout, settings
+
+    set_fluid_unit("bogus")  # falls back to fl oz
+    with session_scope() as s:
+        _yogurt, coffee, _cola = _drinks(s)
+        entry(s, coffee, 355, NOW - timedelta(hours=1))  # 12 fl oz
+        e = entry(s, coffee, 240, NOW - timedelta(hours=2))
+        entry_id = e.id
+        p = protection.for_day(s, NY, date(2026, 11, 5))
+    fluids = p.get("fluids")
+    assert fluids.text == "20 fl oz" and fluids.goal_text == "goal 85 fl oz"
+    assert p.gaps()[0] == "64 fl oz of fluids"
+    # Settings: the fluid goal box is in fl oz; 64 fl oz saves as 1,893 ml.
+    assert settings.load_gout_goals(0)[:4] == (85, "Fluids (fl oz)", 4, 200)
+    settings.save_gout_goals(1, 64, 2, 500, 1)
+    with session_scope() as s:
+        assert protection.Goals.load(s).fluid_ml == pytest.approx(1892.7, abs=0.1)
+    # The dialog's fluids box is fl oz too: 6 fl oz of a 240 g portion.
+    assert gout.save_profile(1, entry_id, 0, 0, 0, False, 6, 0, 1, 0, 0, 0)[2] == ""
+    with session_scope() as s:
+        x = profiles.ProfileBook(s).exposure(s.get(FoodLog, entry_id))
+    assert x.fluid_ml == pytest.approx(177.4, abs=0.1)
+
+
+def test_fluids_in_ml_when_chosen(app, db):
+    from gwc.analysis.units import fmt_fluid, set_fluid_unit
+    from gwc.gout import protection
+
+    set_fluid_unit("ml")
+    assert fmt_fluid(355) == "355 ml" and fmt_fluid(2500) == "2.5 L"
+    with session_scope() as s:
+        p = protection.for_day(s, NY, date(2026, 11, 5))
+    assert p.get("fluids").goal_text == "goal 2.5 L" and p.gaps()[0] == "2.5 L of fluids"
