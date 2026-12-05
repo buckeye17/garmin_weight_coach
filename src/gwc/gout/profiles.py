@@ -256,8 +256,12 @@ def save_entry_override(
     animal_purine_mg: float | None,
     alcohol_g: float | None,
     sweet_drink: bool,
+    protect: dict[str, float | None] | None = None,
 ) -> GoutProfile:
     """The user's numbers for one entry as eaten, saved per 100 g.
+
+    `protect` gives the protective amounts in the portion (PROTECT_KEYS: ml, g or mg);
+    left out, the entry keeps the ones it has.
 
     Entries from a library food update the food, so later entries of it agree;
     one-off entries get their own profile. Recipes get a profile of their own,
@@ -278,7 +282,13 @@ def save_entry_override(
         "note": "Set by you",
     }
     current = ProfileBook(s).for_entry(entry)
-    if current is not None and current.protect_known:
+    if protect is not None:
+        if (protect.get("fluid_ml") or 0) * f > PROTECT_MAX["fluid_ml"]:
+            raise ValueError("Fluids can't be more than the portion weighs")
+        if (protect.get("lowfat_dairy_g") or 0) * f > PROTECT_MAX["lowfat_dairy_g"]:
+            raise ValueError("Low-fat dairy can't be more than the portion weighs")
+        values["protect"] = {k: (protect.get(k) or 0) * f for k in PROTECT_KEYS}
+    elif current is not None and current.protect_known:
         # A new row (a one-off entry, or a recipe getting its own) keeps what it had.
         values["protect"] = {k: getattr(current, k) for k in PROTECT_KEYS}
     food = s.get(Food, entry.food_id) if entry.food_id is not None else None

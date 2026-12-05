@@ -12,7 +12,8 @@
   (Zhang et al. 2012). One serving of about 10–12 cherries.
 - Vitamin C. 500 mg a day lowered uric acid modestly in a trial (Huang et al. 2005).
 
-Goals live in prefs (gout.*). Like the trigger load, this is a guide from published
+Goals live in prefs (gout.*), set on the Settings page; 0 turns one into "counts when
+you have some", like coffee. Like the trigger load, this is a guide from published
 findings, not a personal prediction.
 """
 
@@ -28,7 +29,7 @@ from gwc.analysis.food_day import FoodDays
 from gwc.db.models import Activity, FoodLog, WaterLog
 from gwc.gout.profiles import Exposure, ProfileBook
 from gwc.nutrition import log
-from gwc.prefs import get_pref
+from gwc.prefs import get_pref, set_pref
 
 KEYS = ("fluids", "dairy", "coffee", "vitamin_c", "cherries")
 LABELS = {
@@ -37,6 +38,17 @@ LABELS = {
     "coffee": "Coffee",
     "vitamin_c": "Vitamin C",
     "cherries": "Cherries",
+}
+NO_GOAL = "no goal set"
+
+
+# Goal field -> (pref key, most allowed). 0 means no goal: it counts only when you
+# have some, like coffee.
+GOAL_PREFS = {
+    "fluid_ml": ("gout.fluid_goal_ml", 6000.0),
+    "dairy": ("gout.dairy_goal", 4.0),
+    "vitamin_c_mg": ("gout.vitamin_c_goal_mg", 2000.0),
+    "cherries": ("gout.cherry_goal", 3.0),
 }
 
 
@@ -52,12 +64,15 @@ class Goals:
         def num(key: str) -> float:
             return max(0.0, float(get_pref(key, session=s) or 0))
 
-        return cls(
-            num("gout.fluid_goal_ml"),
-            num("gout.dairy_goal"),
-            num("gout.vitamin_c_goal_mg"),
-            num("gout.cherry_goal"),
-        )
+        return cls(**{name: num(key) for name, (key, _) in GOAL_PREFS.items()})
+
+    def save(self, s: Session) -> "Goals":
+        """Store the goals, each kept between 0 and its most allowed."""
+        out = {}
+        for name, (key, most) in GOAL_PREFS.items():
+            out[name] = min(most, max(0.0, float(getattr(self, name) or 0)))
+            set_pref(key, out[name], session=s)
+        return Goals(**out)
 
 
 @dataclass(frozen=True)
@@ -65,7 +80,7 @@ class Protector:
     key: str
     label: str
     value: float  # ml, servings, cups or mg
-    goal: float | None  # None: counts only when you have some (coffee)
+    goal: float | None  # None: counts only when you have some (coffee, or no goal set)
     text: str  # e.g. "1.6 L"
     goal_text: str  # e.g. "goal 3.0 L"
 
@@ -155,8 +170,13 @@ def build(
     x: Exposure, water_ml: float, sweat_ml: float, goals: Goals, unknown: int, logged: bool
 ) -> Protection:
     v = window_values(x, water_ml)
-    fluid_goal = goals.fluid_ml + sweat_ml
+    # A goal of 0 is no goal: like coffee, it counts only when you have some.
+    fluid_goal = goals.fluid_ml + sweat_ml if goals.fluid_ml else None
     servings = "serving" if goals.cherries == 1 else "servings"
+
+    def goal_or_none(g: float) -> float | None:
+        return g or None
+
     return Protection(
         [
             Protector(
@@ -165,15 +185,17 @@ def build(
                 v["fluids"],
                 fluid_goal,
                 fmt_value("fluids", v["fluids"]),
-                f"goal {fluid_goal / 1000:.1f} L",
+                f"goal {fluid_goal / 1000:.1f} L" if fluid_goal else NO_GOAL,
             ),
             Protector(
                 "dairy",
                 "Low-fat dairy",
                 v["dairy"],
-                goals.dairy,
+                goal_or_none(goals.dairy),
                 fmt_value("dairy", v["dairy"]),
-                f"goal {goals.dairy:g} cup{'' if goals.dairy == 1 else 's'}",
+                f"goal {goals.dairy:g} cup{'' if goals.dairy == 1 else 's'}"
+                if goals.dairy
+                else NO_GOAL,
             ),
             Protector(
                 "coffee",
@@ -187,17 +209,17 @@ def build(
                 "vitamin_c",
                 "Vitamin C",
                 v["vitamin_c"],
-                goals.vitamin_c_mg,
+                goal_or_none(goals.vitamin_c_mg),
                 fmt_value("vitamin_c", v["vitamin_c"]),
-                f"goal {goals.vitamin_c_mg:,.0f} mg",
+                f"goal {goals.vitamin_c_mg:,.0f} mg" if goals.vitamin_c_mg else NO_GOAL,
             ),
             Protector(
                 "cherries",
                 "Cherries",
                 v["cherries"],
-                goals.cherries,
+                goal_or_none(goals.cherries),
                 fmt_value("cherries", v["cherries"]),
-                f"goal {goals.cherries:g} {servings}",
+                f"goal {goals.cherries:g} {servings}" if goals.cherries else NO_GOAL,
             ),
         ],
         water_ml,

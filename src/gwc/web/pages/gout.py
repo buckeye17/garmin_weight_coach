@@ -21,6 +21,7 @@ from gwc.coach.jobs import get_jobs
 from gwc.db.models import Activity, FoodLog
 from gwc.db.session import session_scope
 from gwc.gout import estimate, flares, profiles, protection, triggers, water
+from gwc.gout.profiles import CHERRY_SERVING_G, COFFEE_CUP_ML, DAIRY_SERVING_G
 from gwc.web.components.common import (
     card,
     fmt_clock,
@@ -128,14 +129,25 @@ def _day_modal() -> dmc.Modal:
     )
 
 
+# Protective inputs in the dialog: id, label, suffix, step, and the column unit per
+# one of the input's units (cups and servings are stored as g or ml).
+PROTECT_INPUTS = (
+    ("prof-fluid", "Fluids (ml)", "", 50, "fluid_ml", 1.0),
+    ("prof-dairy", "Low-fat dairy (cups)", "", 0.25, "lowfat_dairy_g", DAIRY_SERVING_G),
+    ("prof-coffee", "Coffee (cups)", "", 0.25, "coffee_ml", COFFEE_CUP_ML),
+    ("prof-cherry", "Cherries (servings)", "", 0.25, "cherry_g", CHERRY_SERVING_G),
+    ("prof-vitc", "Vitamin C (mg)", "", 10, "vitamin_c_mg", 1.0),
+)
+
+
 def _profile_modal() -> dmc.Modal:
-    def number(id: str, label: str, suffix: str) -> dmc.NumberInput:
+    def number(id: str, label: str, suffix: str, step: float | None = None) -> dmc.NumberInput:
         return dmc.NumberInput(
             id=id,
             label=label,
             min=0,
-            step=10 if suffix == " mg" else 1,
-            decimalScale=1,
+            step=step or (10 if suffix == " mg" else 1),
+            decimalScale=2 if step and step < 1 else 1,
             allowNegative=False,
             thousandSeparator=",",
             suffix=suffix,
@@ -150,6 +162,21 @@ def _profile_modal() -> dmc.Modal:
                 number("prof-alcohol", "Alcohol in this portion", " g"),
                 dmc.Text("A standard drink is 14 g of alcohol.", size="xs", c="dimmed"),
                 dmc.Checkbox(id="prof-sweet", label="A sugar-sweetened drink or fruit juice"),
+                dmc.Divider(label="Protection in this portion", labelPosition="left"),
+                dmc.SimpleGrid(
+                    [
+                        number(i, label, suffix, step)
+                        for i, label, suffix, step, *_ in PROTECT_INPUTS
+                    ],
+                    cols=2,
+                    spacing="xs",
+                ),
+                dmc.Text(
+                    "Fluids are non-alcoholic drinks and soup. Low-fat dairy is milk or "
+                    "yogurt; a cup is 240 ml. A serving of cherries is about 10–12.",
+                    size="xs",
+                    c="dimmed",
+                ),
                 dmc.Text(id="prof-scope", size="xs", c="dimmed"),
                 dmc.Text(id="prof-source", size="xs", c="dimmed"),
                 dmc.Text(id="prof-error", c="red", size="sm"),
@@ -837,6 +864,7 @@ def rate_day(_values, changed):
     Output("prof-animal", "value"),
     Output("prof-alcohol", "value"),
     Output("prof-sweet", "checked"),
+    *[Output(i, "value") for i, *_ in PROTECT_INPUTS],
     Output("prof-scope", "children"),
     Output("prof-source", "children"),
     Output("prof-error", "children", allow_duplicate=True),
@@ -874,8 +902,15 @@ def open_profile(_clicks, _marks):
                 p.source, "Worked out from the recipe's ingredients"
             )
             source = f"{origin}" + (f": {p.note}" if p.note and p.source == "ai" else "")
-            if x is not None and (helps := protection.summary(x)):
-                source += f" Counts toward protection: {helps}."
+            if not p.protect_known:
+                source += (
+                    " Protection isn't estimated yet; leave it blank to let Claude fill it in."
+                )
+        known = x is not None and p is not None and p.protect_known
+        protect = [
+            round(getattr(x, col) / per, 2 if per > 1 else 1) if known else None
+            for *_, col, per in PROTECT_INPUTS
+        ]
         return (
             True,
             entry.id,
@@ -885,6 +920,7 @@ def open_profile(_clicks, _marks):
             round(x.animal_purine_mg, 1) if x else None,
             round(x.alcohol_g, 1) if x else None,
             bool(p and p.sweet_drink),
+            *protect,
             scope,
             source,
             "",
@@ -901,10 +937,12 @@ def open_profile(_clicks, _marks):
     State("prof-animal", "value"),
     State("prof-alcohol", "value"),
     State("prof-sweet", "checked"),
+    *[State(i, "value") for i, *_ in PROTECT_INPUTS],
     State("gout-changed", "data"),
     prevent_initial_call=True,
 )
-def save_profile(clicks, entry_id, purine, animal, alcohol, sweet, changed):
+def save_profile(clicks, entry_id, purine, animal, alcohol, sweet, *rest):
+    *amounts, changed = rest
     if not clicks or not entry_id:
         raise PreventUpdate
 
@@ -913,6 +951,12 @@ def save_profile(clicks, entry_id, purine, animal, alcohol, sweet, changed):
 
     if num(animal) > num(purine):
         return no_update, no_update, "Meat and seafood purines can't be more than the total"
+    protect = None
+    if any(v not in (None, "") for v in amounts):
+        # All blank keeps what the entry has (or leaves it for Claude to estimate).
+        protect = {
+            col: num(v) * per for (*_, col, per), v in zip(PROTECT_INPUTS, amounts, strict=True)
+        }
     with session_scope() as s:
         try:
             profiles.save_entry_override(
@@ -922,6 +966,7 @@ def save_profile(clicks, entry_id, purine, animal, alcohol, sweet, changed):
                 animal_purine_mg=num(animal),
                 alcohol_g=num(alcohol),
                 sweet_drink=bool(sweet),
+                protect=protect,
             )
         except ValueError as e:
             return no_update, no_update, str(e)

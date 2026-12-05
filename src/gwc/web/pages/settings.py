@@ -21,6 +21,7 @@ from gwc.db.types import utcnow
 from gwc.garmin.client import LoginState
 from gwc.garmin.service import get_auth, get_runner, get_sync_service
 from gwc.garmin.status import GarminOverview, get_overview
+from gwc.gout.protection import Goals
 from gwc.nutrition.nutrients import NUTRIENTS
 from gwc.prefs import get_pref, set_pref
 from gwc.web.components.analysis_text import flag_messages, plan_summary
@@ -251,6 +252,77 @@ def _prefs_card() -> dmc.Card:
     )
 
 
+def _gout_card() -> dmc.Card:
+    def goal(id: str, label: str, most: float, step: float, desc: str):
+        return dmc.NumberInput(
+            id=id,
+            label=label,
+            description=desc,
+            min=0,
+            max=most,
+            step=step,
+            decimalScale=2,
+            allowNegative=False,
+            thousandSeparator=",",
+            inputProps={"inputMode": "decimal"},
+        )
+
+    return dmc.Card(
+        dmc.Stack(
+            [
+                dmc.Group(
+                    [_icon("tabler:shield-heart", 22), dmc.Title("Gout protection goals", order=4)],
+                    gap="xs",
+                ),
+                dmc.Text(
+                    "Daily goals for the protection side of the gout outlook. Set one to 0 "
+                    "for no goal: it then counts when you have some and never against you, "
+                    "like coffee.",
+                    size="xs",
+                    c="dimmed",
+                ),
+                dmc.SimpleGrid(
+                    [
+                        goal(
+                            "gout-goal-fluid",
+                            "Fluids (L)",
+                            6,
+                            0.25,
+                            "Plus Garmin's sweat estimate",
+                        ),
+                        goal(
+                            "gout-goal-dairy",
+                            "Low-fat dairy (cups)",
+                            4,
+                            0.5,
+                            "Milk or yogurt, 240 g a cup",
+                        ),
+                        goal("gout-goal-vitc", "Vitamin C (mg)", 2000, 50, "From food or pills"),
+                        goal(
+                            "gout-goal-cherry",
+                            "Cherries (servings)",
+                            3,
+                            0.5,
+                            "About 10–12 cherries",
+                        ),
+                    ],
+                    cols=2,
+                    spacing="xs",
+                ),
+                dmc.Group(
+                    [
+                        dmc.Text(id="gout-goals-feedback", size="sm", c="brand"),
+                        dmc.Button("Save gout goals", id="gout-goals-save", size="xs"),
+                    ],
+                    justify="space-between",
+                ),
+            ],
+            gap="sm",
+        ),
+        withBorder=True,
+    )
+
+
 def _targets_card() -> dmc.Card:
     inputs = [
         dmc.NumberInput(
@@ -409,7 +481,7 @@ def layout(**_kwargs):
                 spacing="md",
             ),
             dmc.SimpleGrid(
-                [dmc.Stack([_prefs_card(), coach_card()], gap="md"), _targets_card()],
+                [dmc.Stack([_prefs_card(), _gout_card(), coach_card()], gap="md"), _targets_card()],
                 cols={"base": 1, "md": 2},
                 spacing="md",
             ),
@@ -732,6 +804,41 @@ def save_prefs(_clicks, weight, food, hour, saved):
     if hour not in (None, ""):
         set_pref("food_day_fallback_hour", max(0, min(23, int(hour))))
     return "Saved.", (saved or 0) + 1
+
+
+@callback(
+    Output("gout-goal-fluid", "value"),
+    Output("gout-goal-dairy", "value"),
+    Output("gout-goal-vitc", "value"),
+    Output("gout-goal-cherry", "value"),
+    Input("prefs-load", "data"),
+)
+def load_gout_goals(_):
+    with session_scope() as s:
+        g = Goals.load(s)
+    return round(g.fluid_ml / 1000, 2), g.dairy, g.vitamin_c_mg, g.cherries
+
+
+@callback(
+    Output("gout-goals-feedback", "children"),
+    Output("gout-goal-fluid", "value", allow_duplicate=True),
+    Output("gout-goal-dairy", "value", allow_duplicate=True),
+    Output("gout-goal-vitc", "value", allow_duplicate=True),
+    Output("gout-goal-cherry", "value", allow_duplicate=True),
+    Input("gout-goals-save", "n_clicks"),
+    State("gout-goal-fluid", "value"),
+    State("gout-goal-dairy", "value"),
+    State("gout-goal-vitc", "value"),
+    State("gout-goal-cherry", "value"),
+    prevent_initial_call=True,
+)
+def save_gout_goals(_clicks, fluid_l, dairy, vitamin_c, cherries):
+    def num(v) -> float:
+        return float(v) if v not in (None, "") else 0.0
+
+    with session_scope() as s:
+        g = Goals(num(fluid_l) * 1000, num(dairy), num(vitamin_c), num(cherries)).save(s)
+    return "Saved.", round(g.fluid_ml / 1000, 2), g.dairy, g.vitamin_c_mg, g.cherries
 
 
 def _clamp(value, lo: float, hi: float, default: float) -> float:

@@ -836,3 +836,49 @@ def test_gout_page_outlook_timeline_and_water(app, db):
     assert "Undo" in str(gout.render(0)[0])
     card = str(today.render_day(None, 0)[19])
     assert "0.25 L logged as water" in card and "today-water" in card
+
+
+def test_goals_save_clamps_and_zero_means_no_goal(app, db):
+    from gwc.gout import protection
+    from gwc.web.pages import settings
+
+    out = settings.save_gout_goals(1, 3, 0, 9000, "")
+    assert out == ("Saved.", 3.0, 0.0, 2000.0, 0.0)
+    assert settings.load_gout_goals(0) == (3.0, 0.0, 2000.0, 0.0)
+    with session_scope() as s:
+        yogurt, _coffee, _cola = _drinks(s)
+        entry(s, yogurt, 240, NOW - timedelta(hours=1))
+        p = protection.for_day(s, NY, date(2026, 11, 5))
+    dairy, cherries = p.get("dairy"), p.get("cherries")
+    # No goal: counts once you have some, never against you.
+    assert dairy.goal is None and dairy.counts and dairy.met
+    assert dairy.goal_text == "no goal set" and not cherries.counts
+    assert p.get("fluids").goal == 3000 and p.get("vitamin_c").goal == 2000
+    assert not any("dairy" in g or "cherries" in g for g in p.gaps())
+
+
+def test_dialog_edits_protection_per_portion(app, db):
+    from gwc.web.pages import gout
+
+    with session_scope() as s:
+        juice = food(s, "Tart cherry juice")
+        profile(s, juice, 5, sweet=True, fluid_ml=100)
+        e = entry(s, juice, 200, NOW)
+        pending = entry(s, None, 300, NOW, desc="Mystery stew")
+        ids = e.id, pending.id, juice.id
+    # 200 ml fluids, half a cup of dairy, no coffee, 2 servings of cherries, 30 mg C.
+    out = gout.save_profile(1, ids[0], 10, 0, 0, True, 200, 0.5, None, 2, 30, 0)
+    assert out == (False, 1, "")
+    with session_scope() as s:
+        x = profiles.ProfileBook(s).exposure(s.get(FoodLog, ids[0]))
+        row = s.query(GoutProfile).filter_by(food_id=ids[2]).one()
+        assert row.source == "manual"  # saved to the library food
+    assert x.fluid_ml == pytest.approx(200) and x.lowfat_dairy_g == pytest.approx(120)
+    assert x.cherry_servings == pytest.approx(2) and x.vitamin_c_mg == pytest.approx(30)
+    assert x.purine_mg == pytest.approx(10) and x.coffee_ml == 0
+    # More fluid than the portion weighs is refused.
+    assert "Fluids" in gout.save_profile(1, ids[0], 10, 0, 0, True, 900, 0, 0, 0, 0, 0)[2]
+    # All protective boxes blank: purines save, protection stays for Claude to estimate.
+    gout.save_profile(1, ids[1], 40, 20, 0, False, None, None, None, None, None, 0)
+    with session_scope() as s:
+        assert [i["key"] for i in estimate.pending(s, NOW)] == [f"entry:{ids[1]}"]
