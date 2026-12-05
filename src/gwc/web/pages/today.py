@@ -23,7 +23,7 @@ from gwc.analysis.targets import NO_GOAL, TargetPlan, day_targets, refreeze_toda
 from gwc.analysis.units import weight_unit
 from gwc.db.models import FoodLog, ManualActivity
 from gwc.db.session import session_scope
-from gwc.gout import daily, flares, protection, triggers, water
+from gwc.gout import daily, flares, protection, triggers
 from gwc.gout.profiles import Exposure, ProfileBook
 from gwc.nutrition import foods, log
 from gwc.web.components.analysis_text import flag_messages, plan_summary
@@ -40,7 +40,7 @@ from gwc.web.components.common import (
     unit_select_data,
     when_inputs,
 )
-from gwc.web.components.gout_panels import today_card
+from gwc.web.components.gout_panels import today_card, water_callbacks, water_modal
 from gwc.web.components.nutrient_bars import nutrient_bars
 from gwc.web.format import fmt_day
 
@@ -393,6 +393,7 @@ def layout(day: str | None = None, **_kwargs):
             dcc.Store(id="act-id"),
             _edit_modal(),
             _activity_modal(),
+            water_modal("today"),
         ],
         gap="sm",
     )
@@ -748,20 +749,7 @@ def rate_flare_today(values, done):
     return (done or 0) + 1
 
 
-@callback(
-    Output("edit-done", "data", allow_duplicate=True),
-    Input({"type": "today-water", "ml": ALL}, "n_clicks"),
-    State("edit-done", "data"),
-    prevent_initial_call=True,
-)
-def add_water_today(_clicks, done):
-    """The gout card's water buttons: add a glass, or undo the last one."""
-    clicked = triggered_click()
-    if clicked is None:
-        raise PreventUpdate
-    with session_scope() as s:
-        water.tap(s, tz(), now(), int(clicked["ml"]))
-    return (done or 0) + 1
+water_callbacks("today", "edit-done")  # the gout card's water buttons and dialog
 
 
 @callback(

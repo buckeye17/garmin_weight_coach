@@ -6,10 +6,12 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import dash_mantine_components as dmc
-from dash import html
+from dash import ALL, Input, Output, State, callback, html, no_update
+from dash.exceptions import PreventUpdate
 
 from gwc.db.models import Activity, FoodLog, GoutDay, GoutFlare, WaterLog
-from gwc.gout import flares, protection
+from gwc.db.session import session_scope
+from gwc.gout import flares, protection, water
 from gwc.gout.factor_days import Row
 from gwc.gout.profiles import Exposure
 from gwc.gout.protection import Protection
@@ -25,7 +27,7 @@ from gwc.gout.triggers import (
     Lookback,
     Report,
 )
-from gwc.web.components.common import fmt_clock, icon
+from gwc.web.components.common import fmt_clock, icon, now, triggered_click, tz
 from gwc.web.format import fmt_day
 
 RISK_VAR = "var(--mantine-color-orange-6)"
@@ -487,7 +489,8 @@ def _balance_text(load: float, prot: Protection, live: bool) -> str:
 
 def outlook(report: Report, prot: Protection, *, prefix: str, live: bool) -> list:
     """Option A: the tug-of-war bar, what's pushing risk up, and what's holding it down.
-    Water buttons have ids {"type": f"{prefix}-water", "ml": n}; ml 0 undoes the last."""
+    Water buttons have ids {"type": f"{prefix}-water", "oz": n}; oz 0 undoes the last.
+    "Custom" is {"type": f"{prefix}-water-custom", "index": 0} and opens water_modal."""
     children: list = [
         dmc.Group(
             [
@@ -525,25 +528,39 @@ def outlook(report: Report, prot: Protection, *, prefix: str, live: bool) -> lis
     if live:
         buttons = [
             dmc.Button(
-                f"+ {ml} ml water",
-                id={"type": f"{prefix}-water", "ml": ml},
+                f"+{oz} oz",
+                id={"type": f"{prefix}-water", "oz": oz},
                 variant="light",
                 color="blue",
                 size="sm",
+                px="sm",
             )
-            for ml in (250, 500)
+            for oz in water.QUICK_OZ
         ]
+        buttons.append(
+            dmc.Button(
+                "Custom…",
+                id={"type": f"{prefix}-water-custom", "index": 0},
+                variant="light",
+                color="blue",
+                size="sm",
+                px="sm",
+            )
+        )
         if prot.water_ml:
             buttons.append(
                 dmc.Button(
                     "Undo",
-                    id={"type": f"{prefix}-water", "ml": 0},
+                    id={"type": f"{prefix}-water", "oz": 0},
                     variant="subtle",
                     color="gray",
                     size="sm",
                 )
             )
-        children.append(dmc.Group(buttons, gap="xs"))
+        children += [
+            dmc.Text("Add water", size="xs", c="dimmed"),
+            dmc.Group(buttons, gap="xs"),
+        ]
     notes = []
     if prot.water_ml:
         notes.append(f"{prot.water_ml / 1000:.2f} L logged as water; other drinks count too.")
@@ -561,6 +578,127 @@ def outlook(report: Report, prot: Protection, *, prefix: str, live: bool) -> lis
 
 
 # --------------------------------------------------------------------------- timeline
+
+
+def water_modal(prefix: str) -> dmc.Modal:
+    """Log a custom amount of water. Ids are f"{prefix}-wm-…"."""
+    return dmc.Modal(
+        dmc.Stack(
+            [
+                dmc.Group(
+                    [
+                        dmc.NumberInput(
+                            id=f"{prefix}-wm-amount",
+                            label="Amount",
+                            min=0,
+                            decimalScale=2,
+                            allowNegative=False,
+                            inputProps={"inputMode": "decimal"},
+                            style={"flex": 1},
+                        ),
+                        dmc.Select(
+                            id=f"{prefix}-wm-unit",
+                            label="Unit",
+                            data=list(water.UNITS),
+                            value="fl oz",
+                            allowDeselect=False,
+                            comboboxProps={"withinPortal": True},
+                            style={"flex": 1},
+                        ),
+                    ],
+                    grow=True,
+                    align="flex-start",
+                ),
+                dmc.Text(id=f"{prefix}-wm-note", size="xs", c="dimmed"),
+                dmc.Text(id=f"{prefix}-wm-error", c="red", size="sm"),
+                dmc.Group([dmc.Button("Add", id=f"{prefix}-wm-save")], justify="flex-end"),
+            ]
+        ),
+        id=f"{prefix}-wm",
+        title="Add water",
+        centered=True,
+    )
+
+
+def water_note(amount, unit: str | None) -> str:
+    """What a custom amount comes to, e.g. "About 355 ml (12 fl oz)"."""
+    try:
+        ml = water.to_ml(float(amount), unit or "")
+    except (TypeError, ValueError):
+        return ""
+    if ml <= 0:
+        return ""
+    oz = ml / water.FL_OZ_ML
+    return f"About {ml:,.0f} ml ({oz:,.1f} fl oz)".replace(".0 fl", " fl")
+
+
+def water_callbacks(prefix: str, store: str) -> None:
+    """Wire up the outlook's water buttons and water_modal(prefix) on a page. Each
+    change bumps the `store` counter the page re-renders from."""
+
+    @callback(
+        Output(store, "data", allow_duplicate=True),
+        Input({"type": f"{prefix}-water", "oz": ALL}, "n_clicks"),
+        State(store, "data"),
+        prevent_initial_call=True,
+    )
+    def quick_add(_clicks, n):
+        """+8/16/32 oz, or (oz 0) undo the current food day's last."""
+        clicked = triggered_click()
+        if clicked is None:
+            raise PreventUpdate
+        with session_scope() as s:
+            water.tap(s, tz(), now(), water.to_ml(clicked["oz"], "fl oz"))
+        return (n or 0) + 1
+
+    @callback(
+        Output(f"{prefix}-wm", "opened", allow_duplicate=True),
+        Output(f"{prefix}-wm-amount", "value"),
+        Output(f"{prefix}-wm-error", "children", allow_duplicate=True),
+        Input({"type": f"{prefix}-water-custom", "index": ALL}, "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def open_custom(_clicks):
+        if triggered_click() is None:
+            raise PreventUpdate
+        return True, None, ""
+
+    @callback(
+        Output(f"{prefix}-wm-note", "children"),
+        Input(f"{prefix}-wm-amount", "value"),
+        Input(f"{prefix}-wm-unit", "value"),
+    )
+    def note(amount, unit):
+        return water_note(amount, unit)
+
+    @callback(
+        Output(f"{prefix}-wm", "opened", allow_duplicate=True),
+        Output(store, "data", allow_duplicate=True),
+        Output(f"{prefix}-wm-error", "children", allow_duplicate=True),
+        Input(f"{prefix}-wm-save", "n_clicks"),
+        State(f"{prefix}-wm-amount", "value"),
+        State(f"{prefix}-wm-unit", "value"),
+        State(store, "data"),
+        prevent_initial_call=True,
+    )
+    def save_custom(clicks, amount, unit, n):
+        if not clicks:
+            raise PreventUpdate
+        if error := add_custom_water(amount, unit):
+            return no_update, no_update, error
+        return False, (n or 0) + 1, ""
+
+
+def add_custom_water(amount, unit: str | None) -> str:
+    """Log water from the dialog; returns what's wrong, or "" once it's saved."""
+    if amount in (None, "") or float(amount) <= 0:
+        return "Enter an amount"
+    try:
+        with session_scope() as s:
+            water.add_water(s, now(), water.to_ml(float(amount), unit or ""))
+    except ValueError as e:
+        return str(e)
+    return ""
 
 
 def _pct(t: datetime, start: datetime, end: datetime) -> float:

@@ -48,6 +48,8 @@ from gwc.web.components.gout_panels import (
     severity_guide,
     sources_list,
     timeline,
+    water_callbacks,
+    water_modal,
 )
 from gwc.web.format import fmt_day
 
@@ -222,6 +224,7 @@ def layout(**_kwargs):
             _flare_modal(),
             _day_modal(),
             _profile_modal(),
+            water_modal("gout"),
         ],
         gap="sm",
     )
@@ -563,19 +566,7 @@ def poll_estimate(_n, job_id, changed):
 # --------------------------------------------------------------------------- water
 
 
-@callback(
-    Output("gout-changed", "data", allow_duplicate=True),
-    Input({"type": "gout-water", "ml": ALL}, "n_clicks"),
-    State("gout-changed", "data"),
-    prevent_initial_call=True,
-)
-def add_water(_clicks, changed):
-    clicked = triggered_click()
-    if clicked is None:
-        raise PreventUpdate
-    with session_scope() as s:
-        water.tap(s, tz(), now(), int(clicked["ml"]))
-    return (changed or 0) + 1
+water_callbacks("gout", "gout-changed")
 
 
 # --------------------------------------------------------------------------- flares

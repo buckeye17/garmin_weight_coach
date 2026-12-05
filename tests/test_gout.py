@@ -684,14 +684,32 @@ def test_water_tap_adds_and_undoes(db):
     from gwc.gout import water
 
     with session_scope() as s:
-        water.tap(s, NY, NOW - timedelta(hours=1), 250)
+        water.tap(s, NY, NOW - timedelta(hours=1), water.to_ml(8, "fl oz"))
         water.tap(s, NY, NOW, 500)
         water.tap(s, NY, NOW, 0)  # undo the 500
-        assert [w.ml for w in water.between(s, NOW - timedelta(days=1), NOW + timedelta(1))] == [
-            250
-        ]
+        rows = water.between(s, NOW - timedelta(days=1), NOW + timedelta(1))
+        assert [round(w.ml) for w in rows] == [237]
+        assert water.to_ml(1, "gallons") == pytest.approx(3785.4, abs=0.1)
+        assert water.to_ml(2, "cups") == pytest.approx(473.2, abs=0.1)
         with pytest.raises(ValueError):
             water.add_water(s, NOW, 5000)
+        with pytest.raises(ValueError):
+            water.to_ml(1, "buckets")
+
+
+def test_custom_water_dialog(app, db):
+    from gwc.gout import water
+    from gwc.web.components.gout_panels import add_custom_water, water_note
+
+    assert water_note(12, "fl oz") == "About 355 ml (12 fl oz)"
+    assert water_note(1, "L") == "About 1,000 ml (33.8 fl oz)"
+    assert water_note(None, "fl oz") == ""
+    assert add_custom_water(1.5, "cups") == ""
+    assert add_custom_water(None, "fl oz") == "Enter an amount"
+    assert "gallon" in add_custom_water(2, "gallons")
+    with session_scope() as s:
+        rows = water.between(s, NOW - timedelta(days=400), NOW + timedelta(days=400))
+        assert [round(w.ml) for w in rows] == [355]
 
 
 def test_old_profiles_get_protection_filled_in(db, monkeypatch):
@@ -823,8 +841,9 @@ def test_gout_page_outlook_timeline_and_water(app, db):
     assert "gout-mark" in text and "Steak" in text and "low-fat dairy" in text
 
     patterns = _callback_patterns()
-    marks = [i for i in _pattern_ids(panel) if i["type"] in ("gout-mark", "gout-water")]
-    assert {i["type"] for i in marks} == {"gout-mark", "gout-water"}
+    kinds = {"gout-mark", "gout-water", "gout-water-custom"}
+    marks = [i for i in _pattern_ids(panel) if i["type"] in kinds]
+    assert {i["type"] for i in marks} == kinds and "+32 oz" in text and "Custom…" in text
     assert all(set(i) == patterns[i["type"]] for i in marks)
     keys = [json.dumps(i, sort_keys=True) for i in _pattern_ids(panel)]
     assert len(keys) == len(set(keys))  # a beer is both purines and alcohol: unique ids
