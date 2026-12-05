@@ -24,7 +24,7 @@ from gwc.analysis.units import weight_unit
 from gwc.db.models import FoodLog, ManualActivity
 from gwc.db.session import session_scope
 from gwc.gout import daily, flares, triggers
-from gwc.gout.profiles import ProfileBook
+from gwc.gout.profiles import Exposure, ProfileBook
 from gwc.nutrition import foods, log
 from gwc.web.components.analysis_text import flag_messages, plan_summary
 from gwc.web.components.common import (
@@ -398,8 +398,14 @@ def layout(day: str | None = None, **_kwargs):
     )
 
 
-def _entry_row(e: FoodLog, day: date, is_past: bool):
-    macros = f"P {e.protein_g:,.0f} · C {e.carbs_g:,.0f} · F {e.fat_g:,.0f}"
+def _entry_row(e: FoodLog, day: date, is_past: bool, purines: Exposure | None):
+    """`purines`: the entry's share of the day's purine total, None if not estimated yet."""
+    # Non-breaking spaces keep each label with its number when the line wraps.
+    macros = f"P\u00a0{e.protein_g:,.0f} · C\u00a0{e.carbs_g:,.0f} · F\u00a0{e.fat_g:,.0f}"
+    if purines is None:
+        pur = "purines not estimated yet"
+    else:
+        pur = f"{purines.purine_mg:,.0f}\u00a0mg purines"
     amount = e.unit_label or f"{e.grams:,.0f} g"
     row = dmc.UnstyledButton(
         dmc.Paper(
@@ -411,7 +417,9 @@ def _entry_row(e: FoodLog, day: date, is_past: bool):
                             dmc.Text(
                                 e.description, size="sm", fw=500, lineClamp=2 if is_past else 1
                             ),
-                            dmc.Text(f"{amount} · {macros}", size="xs", c="dimmed", lineClamp=1),
+                            dmc.Text(
+                                f"{amount} · {macros} · {pur}", size="xs", c="dimmed", lineClamp=3
+                            ),
                         ],
                         gap=0,
                         flex=1,
@@ -630,12 +638,13 @@ def render_day(selected, _edited):
         start, (end, from_sleep) = fd.start_of(day), fd.end_of(day)
         entries = log.entries_for_day(s, day, fd)
         totals = log.totals(entries)
-        purines = daily.day_purines(ProfileBook(s), day, entries)
+        book = ProfileBook(s)
+        purines = daily.day_purines(book, day, entries)
         plan = day_targets(s, zone, now(), day)
         targets = plan.values
         incomplete = log.is_incomplete(s, day)
         is_sick = log.is_sick(s, day)
-        entry_rows = [_entry_row(e, day, day < today) for e in entries] or [
+        entry_rows = [_entry_row(e, day, day < today, book.exposure(e)) for e in entries] or [
             dmc.Text("Nothing logged for this day yet.", size="sm", c="dimmed")
         ]
         activity_rows = [_activity_row(w, day) for w in plan.workouts] or [

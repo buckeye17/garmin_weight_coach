@@ -212,6 +212,37 @@ def test_only_past_entries_can_be_logged_for_today(seeded):
     assert "entry-row" in str(now_[8]) and "entry-repeat" not in str(now_[8])
 
 
+def test_today_entries_show_their_purines(seeded):
+    from gwc.db.models import FoodLog, LogSource
+    from gwc.db.session import session_scope
+    from gwc.db.types import utcnow
+    from gwc.gout.profiles import save_profile
+    from gwc.web.components.common import tz
+    from gwc.web.pages import today
+
+    with session_scope() as s:
+        entry = dict(tz=str(tz()), eaten_at=utcnow(), kcal=300, source=LogSource.CUSTOM)
+        steak = FoodLog(description="Steak", grams=200, **entry)
+        toast = FoodLog(description="Toast", grams=50, **entry)
+        s.add_all([steak, toast])
+        s.flush()
+        save_profile(
+            s,
+            food_log_id=steak.id,
+            purine_mg=120,
+            animal_purine_mg=120,
+            alcohol_g=0,
+            sweet_drink=False,
+            source="manual",
+        )
+    out = today.render_day(None, 0)
+    rows = str(out[8]).replace("\\xa0", " ")  # non-breaking spaces, as repr shows them
+    # 120 mg per 100 g × 200 g, matching the day's total up top.
+    assert "240 mg purines" in rows and "P 0 · C 0 · F 0" in rows
+    assert "240 mg" in str(out[12])
+    assert "purines not estimated yet" in rows
+
+
 def test_today_sick_switch_and_note(seeded):
     from datetime import timedelta
 
