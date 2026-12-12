@@ -367,25 +367,39 @@ def _food_row(f: Food) -> dmc.Paper:
     if f.brand:
         details.append(f.brand)
     details += f.category_names
-    edit = (
-        [
-            dmc.ActionIcon(
-                icon("tabler:pencil"),
+    # The same menu on every row; USDA records can't be edited, only removed.
+    items = []
+    if f.source is not FoodSource.USDA:
+        items.append(
+            dmc.MenuItem(
+                "Edit",
                 id={"type": "food-edit", "index": f.id},
-                variant="subtle",
-                **{"aria-label": f"Edit {f.name}"},
+                leftSection=icon("tabler:pencil", 16),
             )
-        ]
-        if f.source is not FoodSource.USDA
-        else [
-            dmc.ActionIcon(
-                icon("tabler:trash"),
-                id={"type": "food-remove", "index": f.id},
-                variant="subtle",
-                color="red",
-                **{"aria-label": f"Remove {f.name}"},
-            )
-        ]
+        )
+    items.append(
+        dmc.MenuItem(
+            "Remove from library",
+            id={"type": "food-remove", "index": f.id},
+            leftSection=icon("tabler:trash", 16),
+            color="red",
+        )
+    )
+    actions = dmc.Menu(
+        [
+            dmc.MenuTarget(
+                dmc.ActionIcon(
+                    icon("tabler:dots-vertical"),
+                    variant="subtle",
+                    color="gray",
+                    size="lg",
+                    **{"aria-label": f"Actions for {f.name}"},
+                )
+            ),
+            dmc.MenuDropdown(items),
+        ],
+        position="bottom-end",
+        withinPortal=True,
     )
     return dmc.Paper(
         dmc.Group(
@@ -406,7 +420,7 @@ def _food_row(f: Food) -> dmc.Paper:
                     flex=1,
                     miw=0,
                 ),
-                *edit,
+                actions,
             ],
             wrap="nowrap",
             gap="xs",
@@ -440,7 +454,9 @@ def render_list(kind, query, category, _changed, _added):
         )
         rows = [_food_row(f) for f in items]
     chips = category_chips(
-        categories, "Give foods categories like Snack or Restaurant, then filter by them here."
+        categories,
+        "Give foods categories like Snack or Restaurant, then filter by them here.",
+        all_label="Any category",  # not a second "All" under All / Foods / Recipes
     )
     if rows:
         return rows, chips, category

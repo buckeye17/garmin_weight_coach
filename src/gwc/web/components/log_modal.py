@@ -54,13 +54,13 @@ def category_input(id: str) -> dmc.TagsInput:
 ALL_CATEGORIES = "__all__"
 
 
-def category_chips(categories: list[str], empty_hint: str) -> list:
+def category_chips(categories: list[str], empty_hint: str, all_label: str = "All") -> list:
     """'All' plus one chip per category, for a ChipGroup whose value is ALL_CATEGORIES or a name."""
     if not categories:
         return [dmc.Text(empty_hint, size="xs", c="dimmed")]
     return [
         dmc.Chip(name, value=value, size="xs")
-        for name, value in [("All", ALL_CATEGORIES), *((c, c) for c in categories)]
+        for name, value in [(all_label, ALL_CATEGORIES), *((c, c) for c in categories)]
     ]
 
 

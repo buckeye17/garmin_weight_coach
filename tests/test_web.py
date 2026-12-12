@@ -667,6 +667,28 @@ def test_library_recipe_from_a_description(app, isolated_settings, monkeypatch):
         assert recipe.servings[0].grams == pytest.approx(750 / 4)
 
 
+def test_library_rows_share_one_actions_menu(app):
+    from gwc.db.models import Food, FoodSource
+    from gwc.web.components.log_modal import ALL_CATEGORIES, category_chips
+    from gwc.web.pages import library
+
+    def menu_ids(source):
+        row = library._food_row(Food(id=7, name="Oats", source=source, is_favorite=False))
+        text = str(row)
+        return [t for t in ("food-edit", "food-remove") if t in text], "Actions for Oats" in text
+
+    assert menu_ids(FoodSource.CUSTOM) == (["food-edit", "food-remove"], True)
+    assert menu_ids(FoodSource.RECIPE) == (["food-edit", "food-remove"], True)
+    assert menu_ids(FoodSource.USDA) == (["food-remove"], True)  # a USDA record isn't editable
+
+    chips = category_chips(["Snack"], "hint", all_label="Any category")
+    assert [(c.children, c.value) for c in chips] == [
+        ("Any category", ALL_CATEGORIES),
+        ("Snack", "Snack"),
+    ]
+    assert category_chips(["Snack"], "hint")[0].children == "All"  # Log keeps its label
+
+
 @pytest.mark.parametrize(
     ("text", "name", "servings"),
     [
