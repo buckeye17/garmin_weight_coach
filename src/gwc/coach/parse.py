@@ -56,6 +56,12 @@ _NUTRIENT_OBJECT = {
     "additionalProperties": False,
 }
 SOURCE_KINDS = ["official", "third_party", "not_found"]
+RECIPE_INTRO = (
+    "I'm saving a recipe, not logging a meal. Itemize its ingredients, each with the amount "
+    "used in the whole batch, weighed as it goes in (raw, as bought; drained where I say "
+    "so). Don't add cooking fat or anything else I didn't list, and leave eaten_at null. "
+    "The number of servings or the cooked weight, if I give them, aren't ingredients.\n\n"
+)
 MAX_THREAD_MESSAGES = 24  # the first message, then the most recent turns
 
 RESTAURANT_SCHEMA: dict[str, Any] = {
@@ -435,10 +441,12 @@ def parse_description(
     job: Job | None = None,
     photo: str | None = None,
     day: date | None = None,
+    recipe: bool = False,
 ) -> dict:
     """Run Claude over `text` and an optional plate `photo` (a data: URL).
 
     `day` is a past food day being filled in: times without a date fall on it.
+    `recipe` means `text` lists a recipe's ingredients, to save rather than log.
     Returns the review rows and what Claude said (see `_turn_result`).
     """
     images = [image_from_data_url(photo)] if photo else []
@@ -455,7 +463,7 @@ def parse_description(
         + "\n\n"
         + past
         + ("A photo of my plate is attached.\n\n" if images else "")
-        + f"What I ate:\n{what}"
+        + (RECIPE_INTRO + f"Recipe:\n{what}" if recipe else f"What I ate:\n{what}")
     )
     lookup = FoodLookup()
     first = [{"role": "user", "content": prompt}]

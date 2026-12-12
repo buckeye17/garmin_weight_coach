@@ -2,14 +2,19 @@
 
 Browse, favorite, edit and remove them; add one by describing or scanning it
 (components/describe.py in "library" mode) or by hand with the food and recipe
-editors. Recipes can pull ingredients from USDA or a scanned barcode.
+editors. Recipes can pull ingredients from USDA or a scanned barcode, or be
+described: the panel's "recipe" mode itemizes them, and Build recipe saves them
+as foods and opens the recipe editor with them as its ingredients.
 """
+
+import re
 
 import dash
 import dash_mantine_components as dmc
 from dash import ALL, Input, Output, State, callback, clientside_callback, ctx, dcc, no_update
 from dash.exceptions import PreventUpdate
 
+from gwc.coach.parse import save_items
 from gwc.db.models import Food, FoodSource
 from gwc.db.session import session_scope
 from gwc.nutrition import barcode, foods
@@ -25,7 +30,16 @@ from gwc.web.components.common import (
     triggered_click,
     unit_select_data,
 )
-from gwc.web.components.describe import describe_panel
+from gwc.web.components.describe import (
+    GO_LABELS,
+    HELP,
+    PLACEHOLDERS,
+    REVIEW_VALUES,
+    as_library_rows,
+    chosen_rows,
+    collect_edits,
+    describe_panel,
+)
 from gwc.web.components.log_modal import (
     ALL_CATEGORIES,
     category_chips,
@@ -42,6 +56,11 @@ KIND_SOURCES = {
     "recipe": [FoodSource.RECIPE],
 }
 SOURCE_BADGE = {FoodSource.USDA: "USDA", FoodSource.CUSTOM: "Mine", FoodSource.RECIPE: "Recipe"}
+GRAMS_TEXT = re.compile(r"\d\s*(?:g|grams?)$", re.IGNORECASE)
+DESCRIBED = "describe"  # re-source: the recipe in the editor came from the describe panel
+SERVINGS_TEXT = re.compile(
+    r"\b(?:makes|serves|yields?)\s+(?:about\s+)?(\d+)\b|\b(\d+)\s+servings\b", re.IGNORECASE
+)
 
 
 # --------------------------------------------------------------------------- layout
@@ -114,6 +133,30 @@ def _recipe_editor() -> dmc.Modal:
     return dmc.Modal(
         dmc.Stack(
             [
+                dmc.Paper(
+                    dmc.Group(
+                        [
+                            dmc.Text(
+                                "Have the ingredient list? Describe it and Claude finds each "
+                                "ingredient.",
+                                size="sm",
+                                flex=1,
+                                miw=160,
+                            ),
+                            dmc.Button(
+                                "Describe it",
+                                id="re-describe",
+                                variant="light",
+                                size="xs",
+                                leftSection=icon("tabler:sparkles", 16),
+                            ),
+                        ],
+                        gap="xs",
+                    ),
+                    id="re-describe-box",
+                    p="xs",
+                    withBorder=True,
+                ),
                 dmc.TextInput(id="re-name", label="Recipe name", required=True),
                 category_input("re-cats"),
                 dmc.Divider(label="Add ingredient", labelPosition="left"),
@@ -274,7 +317,25 @@ def layout(**_kwargs):
                         grow=True,
                     ),
                     dmc.TabsPanel(_browse_tab(), value="browse"),
-                    dmc.TabsPanel(dmc.Box(describe_panel("library"), pt="sm"), value="add"),
+                    dmc.TabsPanel(
+                        dmc.Stack(
+                            [
+                                dmc.SegmentedControl(
+                                    id="library-add-as",
+                                    data=[
+                                        {"value": "library", "label": "Foods"},
+                                        {"value": "recipe", "label": "Recipe"},
+                                    ],
+                                    value="library",
+                                    fullWidth=True,
+                                ),
+                                describe_panel("library"),
+                            ],
+                            pt="sm",
+                            gap="sm",
+                        ),
+                        value="add",
+                    ),
                 ],
                 id="library-tabs",
                 value="browse",
@@ -286,6 +347,8 @@ def layout(**_kwargs):
             dcc.Store(id="re-scan-code"),
             dcc.Store(id="re-scan-js"),
             dcc.Store(id="re-usda-hits"),
+            dcc.Store(id="re-source"),  # DESCRIBED when the editor's recipe was described
+            dcc.Store(id="re-draft"),  # {"name", "categories"} typed before Describe it
             dcc.Store(id="foods-changed", data=0),
             _food_editor(),
             _recipe_editor(),
@@ -564,44 +627,72 @@ def _ingredient_options(s) -> list[dict[str, str]]:
     ]
 
 
+EDITOR_FIELDS = [
+    ("re-modal", "opened"),
+    ("re-id", "data"),
+    ("re-name", "value"),
+    ("re-cats", "data"),
+    ("re-cats", "value"),
+    ("re-items", "data"),
+    ("re-yield", "value"),
+    ("re-servings", "value"),
+    ("re-food", "data"),
+    ("re-archive", "display"),
+    ("re-error", "children"),
+    ("re-modal", "title"),
+    ("re-scan-msg", "children"),
+    ("re-describe-box", "display"),
+    ("re-source", "data"),
+]
+
+
+def _editor_outputs() -> list[Output]:
+    """What opening the recipe editor sets, in `_editor_values` order."""
+    return [Output(i, p, allow_duplicate=True) for i, p in EDITOR_FIELDS]
+
+
+def _editor_values(
+    s,
+    *,
+    recipe_id: int | None = None,
+    name: str = "",
+    categories: list[str] | None = None,
+    items: list[dict] | None = None,
+    yield_g: float | None = None,
+    servings: int | None = None,
+    source: str | None = None,
+) -> tuple:
+    """The recipe editor, open: a new recipe unless `recipe_id` is given."""
+    new = recipe_id is None
+    return (
+        True,
+        recipe_id,
+        name,
+        foods.category_choices(s),
+        categories or [],
+        items or [],
+        yield_g,
+        servings,
+        _ingredient_options(s),
+        "none" if new else "block",
+        "",
+        "New recipe" if new else "Edit recipe",
+        "",
+        "block" if new and source is None else "none",  # offer Describe it on a blank recipe
+        source,
+    )
+
+
 @callback(
-    Output("re-modal", "opened", allow_duplicate=True),
-    Output("re-id", "data"),
-    Output("re-name", "value"),
-    Output("re-cats", "data"),
-    Output("re-cats", "value"),
-    Output("re-items", "data"),
-    Output("re-yield", "value"),
-    Output("re-servings", "value"),
-    Output("re-food", "data"),
-    Output("re-archive", "display"),
-    Output("re-error", "children", allow_duplicate=True),
-    Output("re-modal", "title"),
-    Output("re-scan-msg", "children", allow_duplicate=True),
+    *_editor_outputs(),
     Input("new-recipe", "n_clicks"),
     Input({"type": "food-edit", "index": ALL}, "n_clicks"),
     prevent_initial_call=True,
 )
 def open_recipe_editor(_new, _edit):
     with session_scope() as s:
-        options = _ingredient_options(s)
-        choices = foods.category_choices(s)
         if ctx.triggered_id == "new-recipe":
-            return (
-                True,
-                None,
-                "",
-                choices,
-                [],
-                [],
-                None,
-                None,
-                options,
-                "none",
-                "",
-                "New recipe",
-                "",
-            )
+            return _editor_values(s)
         clicked = triggered_click()
         if clicked is None:
             raise PreventUpdate
@@ -628,21 +719,145 @@ def open_recipe_editor(_new, _edit):
             if recipe.servings and recipe.recipe_yield_g
             else None
         )
-        return (
-            True,
-            recipe.id,
-            recipe.name,
-            choices,
-            recipe.category_names,
-            items,
-            yield_g,
-            n_servings,
-            options,
-            "block",
-            "",
-            "Edit recipe",
-            "",
+        return _editor_values(
+            s,
+            recipe_id=recipe.id,
+            name=recipe.name,
+            categories=recipe.category_names,
+            items=items,
+            yield_g=yield_g,
+            servings=n_servings,
         )
+
+
+# --------------------------------------------------------------------------- described recipes
+
+
+@callback(
+    Output("ai-mode", "data"),
+    Output("ai-text", "placeholder"),
+    Output("ai-help", "children"),
+    Output("ai-go", "children"),
+    Output("ai-save", "display"),
+    Output("ai-recipe", "display"),
+    Input("library-add-as", "value"),
+    prevent_initial_call=True,
+)
+def describe_as(mode):
+    """Point the describe panel at new foods or at a recipe's ingredients."""
+    mode = "recipe" if mode == "recipe" else "library"
+    recipe = mode == "recipe"
+    return (
+        mode,
+        PLACEHOLDERS[mode],
+        HELP[mode],
+        GO_LABELS[mode],
+        "none" if recipe else "block",
+        "block" if recipe else "none",
+    )
+
+
+@callback(
+    Output("re-modal", "opened", allow_duplicate=True),
+    Output("library-tabs", "value", allow_duplicate=True),
+    Output("library-add-as", "value"),
+    Output("re-draft", "data"),
+    Input("re-describe", "n_clicks"),
+    State("re-name", "value"),
+    State("re-cats", "value"),
+    prevent_initial_call=True,
+)
+def describe_recipe(clicks, name, categories):
+    """From a blank recipe to the describe panel, keeping any name typed so far."""
+    if not clicks:
+        raise PreventUpdate
+    draft = {"name": (name or "").strip(), "categories": categories or []}
+    return False, "add", "recipe", draft
+
+
+def recipe_name(text: str | None) -> str:
+    """'Turkey chili' from 'Turkey chili: 1 lb ground turkey, …'; '' when there's no title."""
+    first = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    title, colon, _rest = first.partition(":")
+    title = title.strip()
+    if not colon or not title or len(title) > 60 or title[0].isdigit():
+        return ""
+    return title
+
+
+def recipe_servings(text: str | None) -> int | None:
+    """6 from '… Makes 6 servings.' or 'serves 6'; None when the text doesn't say."""
+    found = SERVINGS_TEXT.search(text or "")
+    if not found:
+        return None
+    n = int(found.group(1) or found.group(2))
+    return n if 0 < n <= 100 else None
+
+
+def _ingredient_label(row: dict, original: dict | None, grams: float) -> str:
+    """'2 cans (850 g)', or just the grams once the amount was changed in the review."""
+    said = row.get("amount_label")
+    unchanged = row.get("editable") or (
+        original is not None and abs(float(original.get("grams") or 0) - grams) < 0.5
+    )
+    if said and unchanged and not GRAMS_TEXT.search(said):  # not '150 g (150 g)'
+        return f"{said} ({grams:,.0f} g)"
+    return f"{grams:,.0f} g"
+
+
+@callback(
+    Output("ai-items", "data", allow_duplicate=True),
+    Output("ai-error", "children", allow_duplicate=True),
+    Output("re-draft", "data", allow_duplicate=True),
+    *_editor_outputs(),
+    Input("ai-recipe", "n_clicks"),
+    *(State(i, p) for i, p in REVIEW_VALUES),
+    *(State(i, "id") for i, _ in REVIEW_VALUES),
+    State("ai-items", "data"),
+    State("ai-text", "value"),
+    State("re-draft", "data"),
+    prevent_initial_call=True,
+)
+def build_recipe(clicks, *args):
+    """Save the reviewed ingredients as foods and open a new recipe made of them.
+
+    The review stays (its rows now point at the saved foods, so building again
+    doesn't add them twice) until the recipe is saved.
+    """
+    if not clicks:
+        raise PreventUpdate
+    values, ids = list(args[:5]), list(args[5:10])
+    data, text, draft = args[10:]
+    if not data:
+        raise PreventUpdate
+    chosen = chosen_rows(data, collect_edits(values, ids))
+    if not chosen:
+        note = dmc.Alert("Include at least one ingredient first.", color="orange", variant="light")
+        return no_update, note, *[no_update] * (1 + len(EDITOR_FIELDS))
+    originals = {r["key"]: r for r in data.get("items") or []}
+    draft = draft or {}
+    with session_scope() as s:
+        saved = save_items(s, chosen)
+        items = [
+            {
+                "food_id": saved[r["key"]].id,
+                "name": saved[r["key"]].name,
+                "grams": r["grams"],
+                "label": _ingredient_label(r, originals.get(r["key"]), r["grams"]),
+            }
+            for r in chosen
+            if r["key"] in saved
+        ]
+        swapped = as_library_rows(data, chosen, saved)
+        editor = _editor_values(
+            s,
+            name=draft.get("name") or recipe_name(text),
+            categories=draft.get("categories"),
+            items=items,
+            servings=recipe_servings(text),
+            source=DESCRIBED,
+        )
+    return swapped, None, None, *editor
 
 
 @callback(
@@ -844,11 +1059,20 @@ def recipe_preview(items, yield_g, n_servings):
     return rows, text
 
 
+CLEARED_REVIEW = 6  # outputs after the first four that empty the describe panel
+
+
 @callback(
     Output("re-modal", "opened", allow_duplicate=True),
     Output("foods-changed", "data", allow_duplicate=True),
     Output("re-error", "children", allow_duplicate=True),
     Output("foods-kind", "value"),
+    Output("ai-items", "data", allow_duplicate=True),
+    Output("ai-edits", "data", allow_duplicate=True),
+    Output("ai-text", "value", allow_duplicate=True),
+    Output("ai-photo", "data", allow_duplicate=True),
+    Output("library-tabs", "value", allow_duplicate=True),
+    Output("re-source", "data", allow_duplicate=True),
     Input("re-save", "n_clicks"),
     Input("re-archive", "n_clicks"),
     State("re-id", "data"),
@@ -858,16 +1082,20 @@ def recipe_preview(items, yield_g, n_servings):
     State("re-yield", "value"),
     State("re-servings", "value"),
     State("foods-changed", "data"),
+    State("re-source", "data"),
     prevent_initial_call=True,
 )
-def save_recipe(_save, _archive, recipe_id, name, categories, items, yield_g, n_servings, changed):
+def save_recipe(
+    _save, _archive, recipe_id, name, categories, items, yield_g, n_servings, changed, source=None
+):
+    keep = (no_update,) * CLEARED_REVIEW
     if ctx.triggered_id == "re-archive":
         if recipe_id:
             with session_scope() as s:
                 foods.archive_food(s, int(recipe_id))
-        return False, (changed or 0) + 1, "", "recipe"
+        return False, (changed or 0) + 1, "", "recipe", *keep
     if not name or not name.strip():
-        return no_update, no_update, "Give the recipe a name.", no_update
+        return no_update, no_update, "Give the recipe a name.", no_update, *keep
     try:
         with session_scope() as s:
             recipe = foods.save_recipe(
@@ -880,8 +1108,10 @@ def save_recipe(_save, _archive, recipe_id, name, categories, items, yield_g, n_
             )
             foods.set_categories(s, recipe.id, categories or [])
     except ValueError as e:
-        return no_update, no_update, str(e), no_update
-    return False, (changed or 0) + 1, "", "recipe"
+        return no_update, no_update, str(e), no_update, *keep
+    # A described recipe is done with its review: empty the panel and show the new recipe.
+    cleared = (None, {}, "", None, "browse", None) if source == DESCRIBED else keep
+    return False, (changed or 0) + 1, "", "recipe", *cleared
 
 
 dash.register_page(

@@ -696,6 +696,12 @@ def test_parse_plate_photo(db, usda):
     req = llm.get_backend().requests[0]
     assert req.images == [] and "photo" not in req.messages[0]["content"]
 
+    # A recipe's ingredients are asked for as the whole batch, not as a meal eaten.
+    parse.parse_description("chili: 1 lb beef", NY, NOW, recipe=True)
+    content = llm.get_backend().requests[1].messages[0]["content"]
+    assert parse.RECIPE_INTRO in content and "Recipe:\nchili: 1 lb beef" in content
+    assert "What I ate" not in content
+
 
 def test_parse_for_a_past_day(db, usda):
     def respond(req):

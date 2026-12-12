@@ -9,6 +9,7 @@ one review list, and the page's mode decides what its buttons do with them:
 - "log": log the included rows; each can also be added to the library (off by default).
 - "ask": show how the rows would change today's totals, then log or save them.
 - "library": save the included rows to the library.
+- "recipe": the included rows become a recipe's ingredients (pages/library.py builds it).
 
 The user can reply to what Claude found: question a number, change an item or answer
 a question it asked. Claude returns only what changes, and nothing is logged until
@@ -95,6 +96,8 @@ PLACEHOLDERS = {
     "ask": "e.g. a Chick-fil-A spicy deluxe sandwich and medium fries — or 2 slices of "
     "pepperoni pizza",
     "library": "e.g. Fage 2% Greek yogurt, or a Panera broccoli cheddar soup in a bread bowl",
+    "recipe": "e.g. Turkey chili: 1 lb 93% lean ground turkey, 2 cans kidney beans (drained), "
+    "1 can diced tomatoes, 1 onion, 1 tbsp olive oil, 2 tbsp chili powder. Makes 6 servings.",
 }
 HELP = {
     "log": "Claude matches each item to your library or USDA, and looks up chain restaurant "
@@ -107,8 +110,12 @@ HELP = {
     "library": "Describe a food, scan its barcode (or type its number above) or photograph its "
     "Nutrition Facts. Check the numbers, then save. Rename or categorize it in the list "
     "afterwards.",
+    "recipe": "List the ingredients with the amounts for the whole batch, or scan their "
+    "barcodes or photograph their labels. Claude matches each to your library or USDA. Check "
+    "the amounts, then Build recipe to name it and set servings. Ingredients that aren't in "
+    "your library yet are added to it.",
 }
-GO_LABELS = {"log": "Itemize", "ask": "Look up", "library": "Look up"}
+GO_LABELS = {"log": "Itemize", "ask": "Look up", "library": "Look up", "recipe": "Itemize"}
 
 
 def _input_button(label: str, id: str, icon_name: str) -> dmc.Button:
@@ -126,7 +133,15 @@ def describe_panel(mode: str, day: date | None = None) -> dmc.Stack:
             id="ai-save",
             variant="light" if mode == "ask" else "filled",
             leftSection=icon("tabler:books", 16),
-            **({"display": "none"} if mode == "log" else {}),
+            **({"display": "none"} if mode in ("log", "recipe") else {}),
+        )
+    )
+    actions.append(
+        dmc.Button(
+            "Build recipe",
+            id="ai-recipe",
+            leftSection=icon("tabler:chef-hat", 16),
+            **({"display": "none"} if mode != "recipe" else {}),
         )
     )
     actions.append(
@@ -134,7 +149,7 @@ def describe_panel(mode: str, day: date | None = None) -> dmc.Stack:
             "Log items",
             id="ai-confirm",
             leftSection=icon("tabler:check", 16),
-            **({"display": "none"} if mode == "library" else {}),
+            **({"display": "none"} if mode in ("library", "recipe") else {}),
         )
     )
     return dmc.Stack(
@@ -191,7 +206,7 @@ def describe_panel(mode: str, day: date | None = None) -> dmc.Stack:
                 justify="space-between",
                 gap="xs",
             ),
-            dmc.Text(HELP[mode], size="xs", c="dimmed"),
+            dmc.Text(HELP[mode], id="ai-help", size="xs", c="dimmed"),
             dmc.Stack(id="ai-review", gap="xs"),
             dmc.Stack(
                 [
@@ -655,9 +670,10 @@ def lookup_barcode(raw: str, fmt: str | None, data: dict | None, day_value: str 
     State("ai-photo", "data"),
     State("ai-items", "data"),
     State("ai-day", "data"),
+    State("ai-mode", "data"),
     prevent_initial_call=True,
 )
-def start_parse(_clicks, text, photo, data, day_value):
+def start_parse(_clicks, text, photo, data, day_value, mode=None):
     text = (text or "").strip()
     image = (photo or {}).get("image")
     if not text and not image:
@@ -667,8 +683,10 @@ def start_parse(_clicks, text, photo, data, day_value):
         items, note, target = lookup_barcode(text, None, data, day_value)
         found = items is not no_update
         return no_update, True, "none", "", note, items, target, "" if found else no_update
-    zone, at, day = tz(), now(), _day(day_value)
-    job = get_jobs().start("parse", lambda j: parse_description(text, zone, at, j, image, day))
+    zone, at, day, recipe = tz(), now(), _day(day_value), mode == "recipe"
+    job = get_jobs().start(
+        "parse", lambda j: parse_description(text, zone, at, j, image, day, recipe)
+    )
     activity = "Looking at your photo…" if image else "Reading your description…"
     job_ref = {"id": job.id, "kind": "parse"}
     return job_ref, False, "flex", activity, None, no_update, no_update, no_update
@@ -882,7 +900,7 @@ def render_review(data, edits, mode, shown_first):
     children += [_item_card(r, first, mode, edits.get(str(r["key"]), {})) for r in items]
     # The picker follows the meal's first item; adding a later scan leaves the user's choice.
     picker = to_picker(first) if first.isoformat() != shown_first else (no_update, no_update)
-    when = "none" if mode == "library" else "block"
+    when = "none" if mode in ("library", "recipe") else "block"  # nothing is logged
     today = today_so_far() if mode == "ask" else no_update
     return children, "flex", when, *picker, first.isoformat(), today
 
@@ -1111,40 +1129,45 @@ def finish(_log, _save, _discard, *args):
     return None, {}, "", None, message, "block", (done or 0) + 1, None
 
 
+def as_library_rows(data: dict, rows: list[dict], saved: dict) -> dict:
+    """The review with each saved row (from `save_items`) swapped for its library food.
+
+    Call it inside the session that saved them. Saving again then reuses the food.
+    """
+    grams = {r["key"]: r["grams"] for r in rows}
+    swaps = {
+        key: {
+            "source": "my_food",
+            "food_id": food.id,
+            "name": food.name,
+            "per100": per100_of(food),
+            "editable": False,
+            "hit": None,
+            "match": None,
+            "restaurant": None,
+            "per_serving": None,
+            "grams": round(grams[key], 1),
+        }
+        for key, food in saved.items()
+    }
+    items = [{**r, **swaps[r["key"]]} if r["key"] in swaps else r for r in data["items"]]
+    return {**data, "items": items}
+
+
 def _save_to_library(data: dict, chosen: list[dict], mode: str, done: int | None) -> tuple:
     """Add the chosen rows to the library. On Ask they stay in the review, ready to log."""
     rows = [r for r in chosen if r.get("source") != "my_food"]
     with session_scope() as s:
         saved = save_items(s, rows)
         names = [food.name for food in saved.values()]
-        as_library = {
-            key: {
-                "source": "my_food",
-                "food_id": food.id,
-                "name": food.name,
-                "per100": per100_of(food),
-                "editable": False,
-                "hit": None,
-                "match": None,
-                "restaurant": None,
-                "per_serving": None,
-            }
-            for key, food in saved.items()
-        }
+        swapped = as_library_rows(data, rows, saved)
     message = f"Saved {_plural(len(names), 'food')} to your library: {', '.join(names)}."
     if mode != "ask":
         return None, {}, "", None, message, "block", (done or 0) + 1, None
-    grams = {r["key"]: r["grams"] for r in rows}
-    items = [
-        {**r, **as_library[r["key"]], "grams": round(grams[r["key"]], 1)}
-        if r["key"] in as_library
-        else r
-        for r in data["items"]
-    ]
     them = "it" if len(names) == 1 else "them"
     message += f" Log {them} below if you eat {them} now."
     return (
-        {**data, "items": items},
+        swapped,
         no_update,
         no_update,
         no_update,

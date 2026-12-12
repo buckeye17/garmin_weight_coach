@@ -579,6 +579,105 @@ def test_ai_ask_preview_save_then_log(app, isolated_settings, monkeypatch):
         assert s.query(Food).count() == 1
 
 
+def test_library_recipe_from_a_description(app, isolated_settings, monkeypatch):
+    from gwc.db.migrate import upgrade
+    from gwc.db.models import Food, FoodSource
+    from gwc.db.session import session_scope
+    from gwc.web.components import describe
+    from gwc.web.pages import library
+
+    upgrade()
+    mode, placeholder, help_text, go, save_display, recipe_display = library.describe_as("recipe")
+    assert mode == "recipe" and go == "Itemize" and "whole batch" in help_text
+    assert (save_display, recipe_display) == ("none", "block")
+    assert library.describe_as("library")[0] == "library"
+    # Describe it, from a blank recipe, keeps what was typed for the build.
+    assert library.describe_recipe(1, " Stew ", ["Dinner"]) == (
+        False,
+        "add",
+        "recipe",
+        {"name": "Stew", "categories": ["Dinner"]},
+    )
+
+    data, _when, _rest = _review_data()
+    data = {**data, "items": data["items"][:2]}  # rice (300 g) and a stew estimate
+    values = [[150], [True, True], [], ["2"], [600, 30, 60, 15, 3, 6, 300]]
+    ids = [
+        [{"type": "ai-grams", "index": 0}],
+        [{"type": "ai-include", "index": i} for i in (0, 1)],
+        [],
+        [{"type": "ai-count", "index": 1}],
+        [{"type": "ai-nut", "index": 1, "key": k} for k in describe.NUTRIENT_KEYS],
+    ]
+    text = "Beef stew: rice and a bowl of stew. Serves 4."
+
+    def editor(out):
+        return dict(zip(library.EDITOR_FIELDS, out[3:], strict=True))
+
+    out = library.build_recipe(1, *values, *ids, data, text, None)
+    swapped, error, draft = out[:3]
+    fields = editor(out)
+    assert error is None and draft is None
+    assert fields[("re-modal", "opened")] and fields[("re-name", "value")] == "Beef stew"
+    assert fields[("re-servings", "value")] == 4
+    assert fields[("re-source", "data")] == library.DESCRIBED
+    assert fields[("re-describe-box", "display")] == "none"
+    rice, stew = fields[("re-items", "data")]
+    assert (rice["name"], rice["grams"], rice["label"]) == ("Rice", 150, "150 g")  # changed
+    assert (stew["grams"], stew["label"]) == (600, "2 × 1 bowl (600 g)")
+    assert all(r["source"] == "my_food" for r in swapped["items"])
+    with session_scope() as s:
+        assert s.query(Food).count() == 2  # the ingredients joined the library
+
+    # Building again reuses those foods, and a draft's name wins over the text's.
+    draft = {"name": "Stew night", "categories": []}
+    values2 = [[150, 600], [True, True], [], [], []]
+    ids2 = [
+        [{"type": "ai-grams", "index": i} for i in (0, 1)],
+        [{"type": "ai-include", "index": i} for i in (0, 1)],
+        [],
+        [],
+        [],
+    ]
+    again = editor(library.build_recipe(1, *values2, *ids2, swapped, text, draft))
+    assert again[("re-name", "value")] == "Stew night"
+    assert [i["food_id"] for i in again[("re-items", "data")]] == [rice["food_id"], stew["food_id"]]
+    with session_scope() as s:
+        assert s.query(Food).count() == 2
+
+    nothing = [[150], [False, False], [], ["2"], values[4]]
+    assert library.build_recipe(1, *nothing, *ids, data, text, None)[1] is not None
+
+    # Saving the described recipe empties the panel and shows the list.
+    monkeypatch.setattr(library, "ctx", type("Ctx", (), {"triggered_id": "re-save"})())
+    items = fields[("re-items", "data")]
+    out = library.save_recipe(1, None, None, "Beef stew", [], items, None, 4, 0, library.DESCRIBED)
+    assert out[0] is False and out[4:] == (None, {}, "", None, "browse", None)
+    out = library.save_recipe(1, None, None, "Plain", [], items, None, None, 0, None)
+    assert out[4:] == (library.no_update,) * 6
+    with session_scope() as s:
+        recipe = s.query(Food).filter(Food.name == "Beef stew").one()
+        assert recipe.source is FoodSource.RECIPE and len(recipe.recipe_items) == 2
+        assert recipe.servings[0].grams == pytest.approx(750 / 4)
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "servings"),
+    [
+        ("Turkey chili: 1 lb turkey. Makes 6 servings.", "Turkey chili", 6),
+        ("1 lb turkey: browned, serves 4", "", 4),
+        ("oats, milk and 2 eggs", "", None),
+        ("Overnight oats:\n1 cup oats\n8 servings", "Overnight oats", 8),
+        (None, "", None),
+    ],
+)
+def test_library_recipe_name_and_servings_from_text(text, name, servings):
+    from gwc.web.pages import library
+
+    assert library.recipe_name(text) == name
+    assert library.recipe_servings(text) == servings
+
+
 def test_ai_append_rows_keeps_keys_unique():
     from gwc.web.components.describe import append_rows
 
