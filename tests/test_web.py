@@ -587,17 +587,26 @@ def test_library_recipe_from_a_description(app, isolated_settings, monkeypatch):
     from gwc.web.pages import library
 
     upgrade()
-    mode, placeholder, help_text, go, save_display, recipe_display = library.describe_as("recipe")
-    assert mode == "recipe" and go == "Itemize" and "whole batch" in help_text
-    assert (save_display, recipe_display) == ("none", "block")
-    assert library.describe_as("library")[0] == "library"
-    # Describe it, from a blank recipe, keeps what was typed for the build.
-    assert library.describe_recipe(1, " Stew ", ["Dinner"]) == (
-        False,
-        "add",
-        "recipe",
-        {"name": "Stew", "categories": ["Dinner"]},
+    # The list is the page; Add food / Add recipe swap it for the add view.
+    monkeypatch.setattr(library, "ctx", type("Ctx", (), {"triggered_id": "new-recipe"})())
+    assert library.change_view(None, 1, None) == library.VIEW_RECIPE
+    monkeypatch.setattr(library, "ctx", type("Ctx", (), {"triggered_id": "add-back"})())
+    assert library.change_view(1, 1, 1) == library.VIEW_LIST
+    header, listing, add, title, _text, by_hand, mode, _ph, help_text, go, save, build = (
+        library.show_view(library.VIEW_RECIPE)
     )
+    assert (header, listing, add) == ("none", "none", "flex")
+    assert title == "Add a recipe" and by_hand == "Build by hand"
+    assert mode == "recipe" and go == "Itemize" and "whole batch" in help_text
+    assert (save, build) == ("none", "block")
+    assert library.show_view(library.VIEW_FOOD)[6] == "library"
+    assert library.show_view(library.VIEW_LIST)[:3] == ("block", "block", "none")
+    # By hand opens the editor for what's being added, and only that one.
+    monkeypatch.setattr(library, "ctx", type("Ctx", (), {"triggered_id": "add-by-hand"})())
+    assert library.open_recipe_editor(1, [], library.VIEW_RECIPE)[0] is True
+    with pytest.raises(library.PreventUpdate):
+        library.open_food_editor(1, [], library.VIEW_RECIPE)
+    assert library.open_food_editor(1, [], library.VIEW_FOOD)[0] is True
 
     data, _when, _rest = _review_data()
     data = {**data, "items": data["items"][:2]}  # rice (300 g) and a stew estimate
@@ -612,16 +621,15 @@ def test_library_recipe_from_a_description(app, isolated_settings, monkeypatch):
     text = "Beef stew: rice and a bowl of stew. Serves 4."
 
     def editor(out):
-        return dict(zip(library.EDITOR_FIELDS, out[3:], strict=True))
+        return dict(zip(library.EDITOR_FIELDS, out[2:], strict=True))
 
-    out = library.build_recipe(1, *values, *ids, data, text, None)
-    swapped, error, draft = out[:3]
+    out = library.build_recipe(1, *values, *ids, data, text)
+    swapped, error = out[:2]
     fields = editor(out)
-    assert error is None and draft is None
+    assert error is None
     assert fields[("re-modal", "opened")] and fields[("re-name", "value")] == "Beef stew"
     assert fields[("re-servings", "value")] == 4
     assert fields[("re-source", "data")] == library.DESCRIBED
-    assert fields[("re-describe-box", "display")] == "none"
     rice, stew = fields[("re-items", "data")]
     assert (rice["name"], rice["grams"], rice["label"]) == ("Rice", 150, "150 g")  # changed
     assert (stew["grams"], stew["label"]) == (600, "2 × 1 bowl (600 g)")
@@ -629,8 +637,7 @@ def test_library_recipe_from_a_description(app, isolated_settings, monkeypatch):
     with session_scope() as s:
         assert s.query(Food).count() == 2  # the ingredients joined the library
 
-    # Building again reuses those foods, and a draft's name wins over the text's.
-    draft = {"name": "Stew night", "categories": []}
+    # Building again reuses those foods.
     values2 = [[150, 600], [True, True], [], [], []]
     ids2 = [
         [{"type": "ai-grams", "index": i} for i in (0, 1)],
@@ -639,22 +646,21 @@ def test_library_recipe_from_a_description(app, isolated_settings, monkeypatch):
         [],
         [],
     ]
-    again = editor(library.build_recipe(1, *values2, *ids2, swapped, text, draft))
-    assert again[("re-name", "value")] == "Stew night"
+    again = editor(library.build_recipe(1, *values2, *ids2, swapped, text))
     assert [i["food_id"] for i in again[("re-items", "data")]] == [rice["food_id"], stew["food_id"]]
     with session_scope() as s:
         assert s.query(Food).count() == 2
 
     nothing = [[150], [False, False], [], ["2"], values[4]]
-    assert library.build_recipe(1, *nothing, *ids, data, text, None)[1] is not None
+    assert library.build_recipe(1, *nothing, *ids, data, text)[1] is not None
 
     # Saving the described recipe empties the panel and shows the list.
     monkeypatch.setattr(library, "ctx", type("Ctx", (), {"triggered_id": "re-save"})())
     items = fields[("re-items", "data")]
     out = library.save_recipe(1, None, None, "Beef stew", [], items, None, 4, 0, library.DESCRIBED)
-    assert out[0] is False and out[4:] == (None, {}, "", None, "browse", None)
+    assert out[0] is False and out[4:] == (None, {}, "", None, library.VIEW_LIST, None)
     out = library.save_recipe(1, None, None, "Plain", [], items, None, None, 0, None)
-    assert out[4:] == (library.no_update,) * 6
+    assert out[4:] == (library.no_update,) * 4 + (library.VIEW_LIST, library.no_update)
     with session_scope() as s:
         recipe = s.query(Food).filter(Food.name == "Beef stew").one()
         assert recipe.source is FoodSource.RECIPE and len(recipe.recipe_items) == 2

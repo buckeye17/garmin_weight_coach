@@ -118,9 +118,15 @@ HELP = {
 GO_LABELS = {"log": "Itemize", "ask": "Look up", "library": "Look up", "recipe": "Itemize"}
 
 
-def _input_button(label: str, id: str, icon_name: str) -> dmc.Button:
+def _input_button(label: str, id: str, icon_name: str, display: str | None = None) -> dmc.Button:
     return dmc.Button(
-        label, id=id, variant="default", size="sm", px=10, leftSection=icon(icon_name, 16)
+        label,
+        id=id,
+        variant="default",
+        size="sm",
+        px=10,
+        leftSection=icon(icon_name, 16),
+        **({"display": display} if display else {}),
     )
 
 
@@ -190,7 +196,13 @@ def describe_panel(mode: str, day: date | None = None) -> dmc.Stack:
                 [
                     dmc.Group(
                         [
-                            _input_button("Plate photo", "ai-photo-open", "tabler:photo"),
+                            _input_button(
+                                "Plate photo",
+                                "ai-photo-open",
+                                "tabler:photo",
+                                # Not how a library food or a recipe comes in.
+                                display=None if mode in ("log", "ask") else "none",
+                            ),
                             _input_button("Barcode", "ai-scan-open", "tabler:barcode"),
                             _input_button("Label", "ai-label-open", "tabler:file-description"),
                         ],
