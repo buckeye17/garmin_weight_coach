@@ -21,9 +21,10 @@ estimates, restaurant items it couldn't find, labels) show nutrient inputs for o
 portion, times a portion count. Edits are kept in `ai-edits`, so adding a row
 re-renders the list without losing them.
 
-assets/scanner.js does the camera and photo work: a plate photo is downscaled into
-`ai-photo` and only goes to the server when Itemize is pressed; a scanned code
-goes to `ai-scan-code` and a label photo to `ai-label-photo`.
+assets/scanner.js does the camera and photo work: a plate photo, taken with the camera
+or picked from the gallery, is downscaled into `ai-photo` and only goes to the server
+when Itemize is pressed; a scanned code goes to `ai-scan-code` and a label photo to
+`ai-label-photo`.
 """
 
 import re
@@ -101,10 +102,10 @@ PLACEHOLDERS = {
 }
 HELP = {
     "log": "Claude matches each item to your library or USDA, and looks up chain restaurant "
-    "items on the chain's site. For a place without published nutrition, add a photo of your "
-    "plate. For packaged food, scan the barcode (or type its number above) or photograph the "
-    "Nutrition Facts. Nothing is logged until you confirm, and an item joins your library "
-    "only if you tick Add to library.",
+    "items on the chain's site. For a place without published nutrition, take a photo of your "
+    "plate, or pick one from your gallery. For packaged food, scan the barcode (or type its "
+    "number above) or photograph the Nutrition Facts. Nothing is logged until you confirm, and "
+    "an item joins your library only if you tick Add to library.",
     "ask": "Look up food the same way as logging it: describe it, add a photo, scan the "
     "barcode or photograph the label. Nothing is logged or saved unless you choose to.",
     "library": "Describe a food, scan its barcode (or type its number above) or photograph its "
@@ -118,7 +119,7 @@ HELP = {
 GO_LABELS = {"log": "Itemize", "ask": "Look up", "library": "Look up", "recipe": "Itemize"}
 
 
-def _input_button(label: str, id: str, icon_name: str, display: str | None = None) -> dmc.Button:
+def _input_button(label: str, id: str, icon_name: str) -> dmc.Button:
     return dmc.Button(
         label,
         id=id,
@@ -126,7 +127,6 @@ def _input_button(label: str, id: str, icon_name: str, display: str | None = Non
         size="sm",
         px=10,
         leftSection=icon(icon_name, 16),
-        **({"display": display} if display else {}),
     )
 
 
@@ -196,12 +196,21 @@ def describe_panel(mode: str, day: date | None = None) -> dmc.Stack:
                 [
                     dmc.Group(
                         [
-                            _input_button(
-                                "Plate photo",
-                                "ai-photo-open",
-                                "tabler:photo",
+                            dmc.Group(
+                                [
+                                    _input_button("Plate", "ai-photo-open", "tabler:camera"),
+                                    dmc.ActionIcon(
+                                        icon("tabler:photo", 18),
+                                        id="ai-photo-gallery",
+                                        variant="default",
+                                        size=36,  # as tall as the buttons beside it
+                                        **{"aria-label": "Choose a plate photo from the gallery"},
+                                    ),
+                                ],
+                                gap=4,
+                                wrap="nowrap",
                                 # Not how a library food or a recipe comes in.
-                                display=None if mode in ("log", "ask") else "none",
+                                **({} if mode in ("log", "ask") else {"display": "none"}),
                             ),
                             _input_button("Barcode", "ai-scan-open", "tabler:barcode"),
                             _input_button("Label", "ai-label-open", "tabler:file-description"),
@@ -536,10 +545,19 @@ def _item_card(row: dict, first: datetime, mode: str, edit: dict) -> dmc.Paper:
 
 clientside_callback(
     "function (n) { if (n) { window.gwcScanner.pickPhoto("
-    "{store: 'ai-photo', msg: 'ai-msg', camera: false}); }"
+    "{store: 'ai-photo', msg: 'ai-msg', camera: true}); }"
     " return window.dash_clientside.no_update; }",
     Output("ai-js", "data"),
     Input("ai-photo-open", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    "function (n) { if (n) { window.gwcScanner.pickPhoto("
+    "{store: 'ai-photo', msg: 'ai-msg', camera: false}); }"
+    " return window.dash_clientside.no_update; }",
+    Output("ai-js", "data", allow_duplicate=True),
+    Input("ai-photo-gallery", "n_clicks"),
     prevent_initial_call=True,
 )
 

@@ -7,7 +7,7 @@
  * another with open({code, msg}). Problems go to the `msg` text (`scan-js-msg`).
  * Photos are downscaled here (Claude reads at most ~1568 px) and written to a store:
  * `label-photo` (taken with the camera), unless pickPhoto({store, msg, camera})
- * names another. Plate photos pass camera: false so one taken earlier can be picked.
+ * names another. camera: false opens the gallery instead, for a photo taken earlier.
  */
 (function () {
   "use strict";
