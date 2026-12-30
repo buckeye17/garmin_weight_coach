@@ -160,6 +160,10 @@ The user eats past midnight and usually sleeps after 04:00, so a food day is not
 - Entries store raw UTC timestamps and the time zone. Food day is **computed, not stored**, so entries near a boundary move to the correct day once sleep data arrives. Boundaries are computed on the fly from `sleep` (cheap enough that no cache table is needed). A sleep only counts if it starts between 12:00 on D and 18:00 on D+1.
 - Any single entry can be manually pinned to a specific food day.
 - A food day can be marked **incomplete** (partially logged) so it is excluded from averages.
+- A single entry can be marked a **rough** (± 30 %) or **very rough** (± 60 %) guess, for food whose
+  portion or recipe isn't known. Its day still counts. The shares are one standard deviation; guesses
+  on one day are assumed to miss the same way, so their errors add up, and days are independent. The
+  day's total shows the ± and burn estimates and the "as eaten" projection band widen for it.
 - A food day can be marked **sick**, from falling ill until feeling normal again (recovery
   days with a big appetite included). Sick days are left out of the "as eaten" intake, both
   burn estimates, projections and the weight trend: illness and its rebound swing appetite,
@@ -184,6 +188,8 @@ All foods are normalized to nutrients per 100 g plus named servings. The log dia
 `eaten_at` (UTC) + `tz`, `food_id`, `grams`, a **snapshot** of nutrient values at log time (editing a food later doesn't change history), optional `food_day_override`, `source` (search / custom / recipe / ai), and a note.
 
 The **library** is the non-archived rows of `food`. Food joins it only deliberately: entered on the Library page, or a described or scanned item with **Add to library** ticked (Log) or **Save to library** pressed (Ask, Library). Anything else is logged as a one-off: an entry with `food_id` null and only its snapshot. A one-off can be saved to the library later from the entry editor, which makes a custom food from its numbers (its unit label, e.g. "1/2 × 1 bowl (150 g)", gives the serving) and links the entry.
+
+**Before & after** (`open_meal`, `open_meal_item`, `nutrition/open_meals.py`): a meal weighed before eating and again afterwards. Each ingredient is a library food with either a start and a left amount or just the amount eaten; both keep their own unit, so switching between them loses nothing. The meal is in the database from its first ingredient and every change is saved as it's typed, since the second weighing can come an hour later on a reloaded page. An open meal counts toward nothing. Finishing it needs every amount, logs start − left of each ingredient as an ordinary `food_log` entry (the two weights go in its note) and deletes the open meal; ingredients that weren't touched are left out. Several meals can be open at once.
 
 ### 6.3 Natural-language logging (D)
 1. The user types e.g. "2 eggs scrambled in butter and a slice of sourdough at 1:30am".
@@ -211,7 +217,7 @@ Instead of a flat 3,500 kcal/lb, the fat vs. lean split of loss follows Forbes' 
 |---|---|---|
 | **Garmin** | mean Garmin total kcal (resting + active) over the last 7 full food days | immediately |
 | **Adaptive (trend-based)** | mean logged intake − ρ × weight slope over a trailing window (default 21 days; needs weigh-ins spanning ≥ 14 days and ≥ 10 complete food days). The slope is a least-squares fit to the daily weigh-ins, not the smoothed trend's change, which takes weeks to settle on a new rate | after ~2–3 weeks of food logging; shows "calibrating" until then |
-| **Calibrated** (default) | Garmin's 7-day mean plus a correction learned by a Kalman filter over the last 120 food days. State: weight without water noise, which moves by (intake − Garmin's daily total − correction) ÷ ρ, and the correction, starting at 0 ± 300 kcal/day (Garmin as the prior) and drifting up to 15 kcal/day per day. Weigh-ins count as ± 0.6 kg (± 1 kg for 3 days after being sick; skipped while sick and in the first week after logging starts, with the weight level free to jump after either); logged intake ± 12 %, unlogged days ± 900 kcal. Gaps in logging or weigh-ins leave the correction where it was, and one noisy weigh-in barely moves it, so targets don't swing the way the 21-day slope fit can | immediately (Garmin's until there are weigh-ins) |
+| **Calibrated** (default) | Garmin's 7-day mean plus a correction learned by a Kalman filter over the last 120 food days. State: weight without water noise, which moves by (intake − Garmin's daily total − correction) ÷ ρ, and the correction, starting at 0 ± 300 kcal/day (Garmin as the prior) and drifting up to 15 kcal/day per day. Weigh-ins count as ± 0.6 kg (± 1 kg for 3 days after being sick; skipped while sick and in the first week after logging starts, with the weight level free to jump after either); logged intake ± 12 % (combined with the error of any rough guesses that day), unlogged days ± 900 kcal. Gaps in logging or weigh-ins leave the correction where it was, and one noisy weigh-in barely moves it, so targets don't swing the way the 21-day slope fit can | immediately (Garmin's until there are weigh-ins) |
 
 All include whatever workouts you did. Each estimate also reports the mean **net workout kcal** per day over its own days (Garmin activity kcal minus the resting burn for the activity's duration, at the rate of finished days, since Garmin accrues resting kcal through the day), and a **base** burn without it, which targets start from (§7.5).
 
@@ -270,7 +276,7 @@ DMC `AppShell` with a sidebar on desktop and bottom navigation (Today, Log, Ask,
 | Page | Contents |
 |---|---|
 | **Today** (home) | The log for any food day (prev/next, date picker, `?day=`): progress bars for the 7 nutrients vs. targets, remaining kcal, entries with an editor (amount, portion, time, food day, save a one-off to the library); **Add to this day** on past days |
-| **Log** | Tabs: From library (search, categories; favorites then recents) · Describe or scan (log mode, per-item Add to library); amount + unit input (g/oz/servings); time eaten (defaults to now, or midday on a past day) |
+| **Log** | Tabs: From library (search, categories; favorites then recents) · Describe or scan (log mode, per-item Add to library); amount + unit input (g/oz/servings); time eaten (defaults to now, or midday on a past day). A switch opens **Before & after** (`/log/measured`, §6.2); Log and Today link to any unfinished meal |
 | **Ask** | Describe or scan (ask mode): nutrition plus today's totals after eating it; Log or Save to library |
 | **Library** | Tabs: Browse (search, All / Foods / Recipes, categories; favorite, edit, remove) · Describe or scan (library mode); New food and New recipe editors |
 | **Trends** | Weight (raw + trend), body fat, intake vs. Garmin burn and target, sleep, steps, activities; 30d / 90d / 1y / All range |

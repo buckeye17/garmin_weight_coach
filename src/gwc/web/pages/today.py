@@ -25,7 +25,7 @@ from gwc.db.models import FoodLog, ManualActivity
 from gwc.db.session import session_scope
 from gwc.gout import daily, flares, protection, triggers
 from gwc.gout.profiles import Exposure, ProfileBook
-from gwc.nutrition import foods, log
+from gwc.nutrition import certainty, foods, log
 from gwc.web.components.analysis_text import flag_messages, plan_summary
 from gwc.web.components.common import (
     amount_input,
@@ -42,6 +42,7 @@ from gwc.web.components.common import (
 )
 from gwc.web.components.gout_panels import today_card, water_callbacks, water_modal
 from gwc.web.components.nutrient_bars import nutrient_bars
+from gwc.web.components.open_meals import open_meal_notice
 from gwc.web.format import fmt_day
 
 PORTION_PRESETS = ["1/8", "1/4", "1/3", "1/2", "2/3", "3/4", "2"]
@@ -108,6 +109,13 @@ def _edit_modal() -> dmc.Modal:
                     label="Counts toward",
                     description="Set by when you fell asleep; override if needed.",
                     data=[],
+                    allowDeselect=False,
+                ),
+                dmc.Select(
+                    id="edit-certainty",
+                    label="How sure are these calories?",
+                    description="A rough guess still counts; the day is just trusted less.",
+                    data=certainty.OPTIONS,
                     allowDeselect=False,
                 ),
                 dmc.TextInput(id="edit-note", label="Note"),
@@ -286,6 +294,7 @@ def layout(day: str | None = None, **_kwargs):
                 align="center",
                 mb=4,
             ),
+            open_meal_notice(),
             dmc.SimpleGrid(
                 [
                     dmc.Card(
@@ -408,6 +417,9 @@ def _entry_row(e: FoodLog, day: date, is_past: bool, purines: Exposure | None):
     else:
         pur = f"{purines.purine_mg:,.0f}\u00a0mg purines"
     amount = e.unit_label or f"{e.grams:,.0f} g"
+    details = [amount, macros, pur]
+    if mark := certainty.LABELS.get(e.certainty):
+        details.insert(0, mark)
     row = dmc.UnstyledButton(
         dmc.Paper(
             dmc.Group(
@@ -418,9 +430,7 @@ def _entry_row(e: FoodLog, day: date, is_past: bool, purines: Exposure | None):
                             dmc.Text(
                                 e.description, size="sm", fw=500, lineClamp=2 if is_past else 1
                             ),
-                            dmc.Text(
-                                f"{amount} · {macros} · {pur}", size="xs", c="dimmed", lineClamp=3
-                            ),
+                            dmc.Text(" · ".join(details), size="xs", c="dimmed", lineClamp=3),
                         ],
                         gap=0,
                         flex=1,
@@ -428,7 +438,12 @@ def _entry_row(e: FoodLog, day: date, is_past: bool, purines: Exposure | None):
                     ),
                     dmc.Stack(
                         [
-                            dmc.Text(f"{e.kcal:,.0f}", size="sm", fw=700, ta="right"),
+                            dmc.Text(
+                                f"{'~' if mark else ''}{e.kcal:,.0f}",
+                                size="sm",
+                                fw=700,
+                                ta="right",
+                            ),
                             dmc.Text("kcal", size="xs", c="dimmed", ta="right"),
                         ],
                         gap=0,
@@ -546,12 +561,17 @@ def _activity_note(plan: TargetPlan) -> str | None:
 
 
 def _calorie_ring(
-    totals: dict[str, float], plan: TargetPlan, n_entries: int
+    totals: dict[str, float], plan: TargetPlan, n_entries: int, error: float = 0.0
 ) -> tuple[list[dict], list, list]:
-    """Ring sections, the label inside the ring, and the stats beside it."""
+    """Ring sections, the label inside the ring, and the stats beside it.
+
+    `error` is how far the day's rough guesses may put its calories off.
+    """
     eaten = totals.get("kcal") or 0
     target = plan.values.get("kcal")
-    stats = [_ring_stat("Eaten", f"{eaten:,.0f} kcal")]
+    spread = certainty.plus_minus(error)
+    guessed = "includes rough guesses" if spread else None
+    stats = [_ring_stat("Eaten", f"{eaten:,.0f}{spread} kcal", guessed)]
     if not target:
         label = [
             dmc.Text(f"{eaten:,.0f}", className="gwc-ring-value"),
@@ -639,6 +659,7 @@ def render_day(selected, _edited):
         start, (end, from_sleep) = fd.start_of(day), fd.end_of(day)
         entries = log.entries_for_day(s, day, fd)
         totals = log.totals(entries)
+        error = certainty.day_error_kcal(entries)
         book = ProfileBook(s)
         purines = daily.day_purines(book, day, entries)
         plan = day_targets(s, zone, now(), day)
@@ -683,7 +704,7 @@ def render_day(selected, _edited):
             f"(or {end_text} if Garmin has no sleep)"
         )
 
-    ring, remaining, ring_stats = _calorie_ring(totals, plan, len(entries))
+    ring, remaining, ring_stats = _calorie_ring(totals, plan, len(entries), error)
     ring_stats.append(_purine_stat(purines))
     unit = weight_unit()
     hint = []
@@ -903,6 +924,7 @@ def question_link(entry_id):
     Output("edit-day", "data"),
     Output("edit-day", "value"),
     Output("edit-note", "value"),
+    Output("edit-certainty", "value"),
     Output("edit-factor", "value"),
     Output("edit-error", "children", allow_duplicate=True),
     Output("edit-library", "display"),
@@ -939,6 +961,7 @@ def open_edit(_clicks):
             day_options,
             entry.food_day_override.isoformat() if entry.food_day_override else "auto",
             entry.note or "",
+            entry.certainty or certainty.NORMAL,
             "",
             "",
             "none" if food is not None and not food.is_archived else "flex",
@@ -959,10 +982,11 @@ def open_edit(_clicks):
     State("edit-clock", "value"),
     State("edit-day", "value"),
     State("edit-note", "value"),
+    State("edit-certainty", "value"),
     State("edit-done", "data"),
     prevent_initial_call=True,
 )
-def save_edit(_save, _delete, entry_id, amount, unit, day, clock, day_value, note, done):
+def save_edit(_save, _delete, entry_id, amount, unit, day, clock, day_value, note, sure, done):
     if not entry_id:
         raise PreventUpdate
     try:
@@ -980,6 +1004,7 @@ def save_edit(_save, _delete, entry_id, amount, unit, day, clock, day_value, not
                     if day_value in (None, "auto")
                     else date.fromisoformat(day_value),
                     note=note,
+                    certainty=sure,
                 )
     except ValueError as e:
         return no_update, no_update, str(e)

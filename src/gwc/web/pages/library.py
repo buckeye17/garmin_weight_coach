@@ -36,6 +36,7 @@ from gwc.web.components.common import (
 from gwc.web.components.describe import (
     GO_LABELS,
     HELP,
+    N_REVIEW,
     PLACEHOLDERS,
     REVIEW_VALUES,
     as_library_rows,
@@ -856,8 +857,8 @@ def build_recipe(clicks, *args):
     """
     if not clicks:
         raise PreventUpdate
-    values, ids = list(args[:5]), list(args[5:10])
-    data, text = args[10:]
+    values, ids = list(args[:N_REVIEW]), list(args[N_REVIEW : 2 * N_REVIEW])
+    data, text = args[2 * N_REVIEW :]
     if not data:
         raise PreventUpdate
     chosen = chosen_rows(data, collect_edits(values, ids))

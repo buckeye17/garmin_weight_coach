@@ -331,8 +331,48 @@ class FoodLog(TimestampMixin, Base):
     food_day_override: Mapped[date | None] = mapped_column(Date)
     source: Mapped[LogSource] = mapped_column(_enum(LogSource))
     note: Mapped[str | None] = mapped_column(Text)
+    # "rough" or "very_rough" when the calories are a guess (nutrition/certainty.py).
+    certainty: Mapped[str | None] = mapped_column(String(16))
 
     food: Mapped[Food | None] = relationship()
+
+
+class OpenMeal(TimestampMixin, Base):
+    """A meal being weighed before and after eating, kept until it's finished or discarded.
+
+    Nothing here counts toward a day; finishing turns each item into a `FoodLog` entry.
+    """
+
+    __tablename__ = "open_meal"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    eaten_at: Mapped[datetime]
+
+    items: Mapped[list["OpenMealItem"]] = relationship(
+        back_populates="meal", cascade="all, delete-orphan", order_by="OpenMealItem.id"
+    )
+
+
+class OpenMealItem(Base):
+    """One ingredient: what was there at the start and what's left, or just what was eaten.
+
+    Both ways of entering it keep their own amounts, so switching between them loses nothing.
+    """
+
+    __tablename__ = "open_meal_item"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    meal_id: Mapped[int] = mapped_column(ForeignKey("open_meal.id", ondelete="CASCADE"), index=True)
+    food_id: Mapped[int] = mapped_column(ForeignKey("food.id", ondelete="CASCADE"))
+    by_eaten: Mapped[bool] = mapped_column(Boolean, default=False)
+    start_amount: Mapped[float | None] = mapped_column(Float)
+    left_amount: Mapped[float | None] = mapped_column(Float)
+    weighed_unit: Mapped[str] = mapped_column(String(32))  # a `foods.unit_options` value
+    eaten_amount: Mapped[float | None] = mapped_column(Float)
+    eaten_unit: Mapped[str] = mapped_column(String(32))
+
+    meal: Mapped[OpenMeal] = relationship(back_populates="items")
+    food: Mapped[Food] = relationship()
 
 
 class FoodDayStatus(TimestampMixin, Base):

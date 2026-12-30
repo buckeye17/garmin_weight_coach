@@ -17,8 +17,9 @@
   correction itself, which starts at 0 ± CAL_PRIOR_SD (Garmin as the prior) and
   may drift CAL_DRIFT_SD a day. Each weigh-in nudges both, in proportion to how
   much more it says than the noise expected of it. Logged days are trusted to
-  ±CAL_INTAKE_CV and unlogged ones barely at all, so a gap in logging or
-  weigh-ins leaves the correction where it was instead of moving it. With no
+  ±CAL_INTAKE_CV, less when some of the food was a rough guess
+  (nutrition/certainty.py), and unlogged ones barely at all, so a gap in logging
+  or weigh-ins leaves the correction where it was instead of moving it. With no
   weigh-ins yet it is simply Garmin's. Auto uses it.
 
 Days marked sick are left out of the first two (the calibrated one skips their
@@ -118,6 +119,11 @@ LABELS = {"garmin": "Garmin", "adaptive": "Trend-based", "calibrated": "Calibrat
 
 def _sd(values: list[float]) -> float:
     return statistics.stdev(values) if len(values) > 1 else 0.0
+
+
+def mean_guess_se(days: list[DayRecord]) -> float:
+    """How far rough guesses may put the mean intake of `days` off (kcal/day)."""
+    return math.hypot(*(d.guess_sd for d in days)) / len(days) if days else 0.0
 
 
 def step_stats(days: list[DayRecord]) -> dict[str, float | None]:
@@ -290,7 +296,8 @@ def adaptive_tdee(
     intake = statistics.fmean(complete)
     slope, slope_se = linear_slope(points, segments)
     kcal = intake - rho * slope
-    se = math.hypot(_sd(complete) / math.sqrt(len(complete)), rho * slope_se)
+    guess_se = mean_guess_se([d for d in ordinary if d.complete])
+    se = math.hypot(_sd(complete) / math.sqrt(len(complete)), rho * slope_se, guess_se)
     return TdeeEstimate(
         "adaptive",
         kcal,
@@ -400,7 +407,7 @@ def run_calibration(
         burn = (d.garmin_total if d.has_garmin else garmin_kcal) + d.manual_exercise
         burn_sd = CAL_GARMIN_DAY_SD if d.has_garmin else CAL_NO_GARMIN_SD
         if d.complete:
-            intake, intake_sd = d.kcal, CAL_INTAKE_CV * d.kcal
+            intake, intake_sd = d.kcal, math.hypot(CAL_INTAKE_CV * d.kcal, d.guess_sd)
             if not d.sick:
                 recent = (recent + [d.kcal])[-CAL_RECENT_INTAKE_DAYS:]
         else:

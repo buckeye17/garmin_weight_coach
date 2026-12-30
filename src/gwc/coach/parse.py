@@ -18,6 +18,10 @@ A photo of the plate can come with the description (or instead of it), for
 places with no published nutrition. Claude itemizes what it sees; with no
 record behind them those rows are estimates.
 
+Each row carries how sure its calories are (nutrition/certainty.py): Claude marks
+guessed portions and recipes as rough, the review shows the mark for the user to
+change, and it's logged with the entry.
+
 Scanned barcodes and nutrition labels become review rows of the same shape
 (`library_row`, `match_row`, `label_row`), so every way of bringing food in ends
 in one list. A row joins the library only when the user asks (`save`): logged
@@ -41,7 +45,7 @@ from gwc.coach.llm import LLMRequest, get_backend
 from gwc.coach.settings import feature_config
 from gwc.coach.tools import FoodLookup
 from gwc.db.models import Food, FoodLog, FoodSource, LogSource
-from gwc.nutrition import barcode, chains, foods
+from gwc.nutrition import barcode, certainty, chains, foods
 from gwc.nutrition.log import log_food, unit_label
 from gwc.nutrition.nutrients import NUTRIENT_KEYS, per100_of, scale
 from gwc.nutrition.service import get_usda
@@ -161,6 +165,11 @@ ITEMS_SCHEMA: dict[str, Any] = {
                         "description": "The exact item and size as the source lists it, plus "
                         "any calculation, in a short phrase",
                     },
+                    "certainty": {
+                        "type": "string",
+                        "enum": [certainty.NORMAL, certainty.ROUGH, certainty.VERY_ROUGH],
+                        "description": "How far off this item's calories could be",
+                    },
                     "replaces_key": {
                         "anyOf": [{"type": "integer"}, {"type": "null"}],
                         "description": "In a follow-up, the key of the row this replaces; "
@@ -203,6 +212,7 @@ ITEMS_SCHEMA: dict[str, Any] = {
                     "estimate",
                     "restaurant",
                     "basis",
+                    "certainty",
                     "replaces_key",
                     "override",
                 ],
@@ -287,12 +297,14 @@ def resolve_items(
     tz: ZoneInfo,
     now: datetime,
     default_at: datetime | None = None,
+    photo: bool = False,
 ) -> list[dict[str, Any]]:
     """Turn Claude's items into review rows with per-100 g nutrients from real records.
 
     Rows without a record (estimates, restaurant items Claude couldn't find) are
     `editable`: the review shows their nutrients as inputs, prefilled when Claude
-    estimated them.
+    estimated them. Without a mark from Claude, its estimates and items from a
+    plate `photo` count as rough.
     """
     out = []
     for i, item in enumerate(raw):
@@ -349,6 +361,10 @@ def resolve_items(
                 row["name"] = rest["item"]
             if est and grams > 0:
                 row["per100"] = {k: (est.get(k) or 0) * 100 / grams for k in NUTRIENT_KEYS}
+        guessed = photo or (row["source"] == "estimate" and row["per100"])
+        row["certainty"] = item.get("certainty") or (
+            certainty.ROUGH if guessed else certainty.NORMAL
+        )
         out.append(row)
     return out
 
@@ -557,7 +573,7 @@ def _resolve(
 
     raw = data.get("items") or []
     with session_scope() as s:
-        items = resolve_items(s, raw, lookup, tz, now, default_at)
+        items = resolve_items(s, raw, lookup, tz, now, default_at, photo=bool(images))
         for item in raw:
             rest = item.get("restaurant") or {}
             if rest.get("official_url") and rest.get("chain"):
@@ -637,6 +653,7 @@ def rows_for_model(rows: list[dict[str, Any]], edits: dict[str, dict]) -> list[d
                 "included": edit.get("include", not row.get("error")),
                 "nutrients": nutrients and {k: round(v, 1) for k, v in nutrients.items()},
                 "basis": row.get("basis"),
+                "certainty": edit.get("certainty") or row.get("certainty") or certainty.NORMAL,
                 "chain": rest.get("chain"),
                 "source_kind": rest.get("source_kind"),
                 "source_url": rest.get("source_url"),
@@ -841,6 +858,7 @@ def confirm_items(s: Session, rows: list[dict[str, Any]], tz: ZoneInfo) -> int:
                 tz=str(tz),
                 source=source,
                 note=note,
+                certainty=row.get("certainty"),
             )
             entry.unit_label = f"{label} ({grams:.0f} g)"
         else:
@@ -855,6 +873,7 @@ def confirm_items(s: Session, rows: list[dict[str, Any]], tz: ZoneInfo) -> int:
                 unit_label=f"{label} ({grams:.0f} g)",
                 source=source,
                 note=note,
+                certainty=certainty.clean(row.get("certainty")),
                 **{k: round(v, 3) for k, v in totals.items()},
             )
             s.add(entry)

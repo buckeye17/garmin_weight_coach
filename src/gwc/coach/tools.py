@@ -24,6 +24,7 @@ from gwc.db.models import Activity, BodyComp, ManualActivity, Sleep
 from gwc.db.session import session_scope
 from gwc.db.types import utcnow
 from gwc.nutrition import chains, foods, log
+from gwc.nutrition.certainty import day_error_kcal
 from gwc.nutrition.nutrients import NUTRIENT_KEYS
 from gwc.nutrition.service import get_usda
 from gwc.nutrition.usda import UsdaError, UsdaHit
@@ -183,6 +184,7 @@ def get_daily_nutrition(args: dict[str, Any]) -> dict[str, Any]:
             "entries": d.entries,
             **({"sick": True, "left_out_of_projections": True} if d.sick else {}),
             "intake": {k: _r(v, 0) for k, v in d.intake.items()} if d.intake else None,
+            **({"kcal_plus_minus_from_rough_guesses": _r(d.guess_sd, 0)} if d.guess_sd else {}),
             "garmin_total_burn": _r(d.garmin_total, 0),
             "garmin_burn_provisional": d.garmin_provisional,
         }
@@ -216,10 +218,12 @@ def get_food_entries(args: dict[str, Any]) -> dict[str, Any]:
                     "food": e.description,
                     "amount": e.unit_label or f"{e.grams:.0f} g",
                     **{k: _r(getattr(e, k), 0) for k in NUTRIENT_KEYS},
+                    **({"certainty": e.certainty} if e.certainty else {}),
                 }
                 for e in entries
             ],
             "totals": {k: _r(v, 0) for k, v in log.totals(entries).items()},
+            "kcal_plus_minus_from_rough_guesses": _r(day_error_kcal(entries), 0),
         }
 
 

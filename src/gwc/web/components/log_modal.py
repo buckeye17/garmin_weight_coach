@@ -16,7 +16,7 @@ from dash.exceptions import PreventUpdate
 from gwc.coach.parse import default_eaten_at
 from gwc.db.models import Food
 from gwc.db.session import session_scope
-from gwc.nutrition import foods, log
+from gwc.nutrition import certainty, foods, log
 from gwc.nutrition.nutrients import NUTRIENTS, per100_of, scale
 from gwc.web.components.common import (
     amount_input,
@@ -96,6 +96,13 @@ def log_modal(day: date | None = None) -> list:
                         wrap="nowrap",
                     ),
                     when_inputs("logm"),
+                    dmc.Select(
+                        id="logm-certainty",
+                        label="How sure are these calories?",
+                        data=certainty.OPTIONS,
+                        value=certainty.NORMAL,
+                        allowDeselect=False,
+                    ),
                     dmc.Paper(dmc.Text(id="logm-preview", size="sm"), p="xs", withBorder=True),
                     category_input("logm-cats"),
                     dmc.Group(
@@ -128,6 +135,7 @@ def log_modal(day: date | None = None) -> list:
     Output("logm-amount", "value"),
     Output("logm-date", "value"),
     Output("logm-clock", "value"),
+    Output("logm-certainty", "value"),
     Output("logm-fav", "checked"),
     Output("logm-cats", "data"),
     Output("logm-cats", "value"),
@@ -155,6 +163,7 @@ def _open(request, day):
             unit,
             amount_text(amount),
             *to_picker(default_eaten_at(date.fromisoformat(day) if day else None, tz(), now())),
+            certainty.NORMAL,
             food.is_favorite,
             foods.category_choices(s),
             food.category_names,
@@ -216,11 +225,12 @@ def _preview(amount, unit, food_id):
     State("logm-unit", "value"),
     State("logm-date", "value"),
     State("logm-clock", "value"),
+    State("logm-certainty", "value"),
     State("logm-fav", "checked"),
     State("logm-done", "data"),
     prevent_initial_call=True,
 )
-def _submit(_clicks, food_id, amount, unit, day, clock, favorite, done):
+def _submit(_clicks, food_id, amount, unit, day, clock, sure, favorite, done):
     if not food_id:
         raise PreventUpdate
     try:
@@ -233,6 +243,7 @@ def _submit(_clicks, food_id, amount, unit, day, clock, favorite, done):
                 unit=unit,
                 eaten_at=from_picker(day, clock),
                 tz=str(tz()),
+                certainty=sure,
             )
             foods.set_favorite(s, int(food_id), bool(favorite))
             message = f"Logged {entry.unit_label} {entry.description} ({entry.kcal:,.0f} kcal)."

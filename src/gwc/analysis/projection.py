@@ -5,8 +5,8 @@ gives the weight change, the fat share of that change follows Forbes, and the
 burn drops by `kcal_per_kg` per kg lost (smaller body, some adaptation).
 
 The band (10th–90th percentile) comes from repeating the simulation with
-intake bootstrapped from the logged days and TDEE drawn from its estimate's
-standard error.
+intake bootstrapped from the logged days (and shifted by how far rough guesses
+among them may be off) and TDEE drawn from its estimate's standard error.
 """
 
 import random
@@ -74,6 +74,7 @@ def project(
     tdee_kcal: float,
     tdee_se: float,
     intakes: list[float] | None = None,
+    intake_guess_se: float = 0.0,
     fixed_intake: float | None = None,
     days: int = HORIZON_DAYS,
     kcal_per_kg: float = 22.0,
@@ -90,6 +91,8 @@ def project(
     paths = []
     for _ in range(n_sims):
         sim_intake = statistics.fmean(rng.choices(intakes, k=len(intakes))) if intakes else intake
+        if intakes and intake_guess_se:
+            sim_intake += rng.gauss(0.0, intake_guess_se)
         sim_tdee = rng.gauss(tdee_kcal, tdee_se)
         paths.append(simulate(start_kg, fat_kg, sim_intake, sim_tdee, days, kcal_per_kg))
     p10, p90 = [], []
@@ -144,6 +147,7 @@ def scenarios(snap: Snapshot, target_kcal: float | None) -> list[Projection]:
                         tdee_kcal=est.kcal,
                         tdee_se=est.se,
                         intakes=intakes,
+                        intake_guess_se=snap.intakes7_guess_se,
                         **common,
                     )
                 )

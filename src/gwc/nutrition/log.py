@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from gwc.analysis.food_day import FoodDays
 from gwc.db.models import Food, FoodDayStatus, FoodLog, GoutProfile, LogSource
 from gwc.gout.profiles import PROTECT_KEYS, save_profile
+from gwc.nutrition.certainty import clean as clean_certainty
 from gwc.nutrition.foods import (
     RECIPE_LABEL,
     RECIPE_UNIT,
@@ -88,6 +89,7 @@ def log_food(
     tz: str,
     source: LogSource | None = None,
     note: str | None = None,
+    certainty: str | None = None,
 ) -> FoodLog:
     if amount <= 0:
         raise ValueError("Amount must be positive")
@@ -106,6 +108,7 @@ def log_food(
         unit_label=unit_label(amount, option.label),
         source=source or SOURCE_FOR[food.source.value],
         note=note or None,
+        certainty=clean_certainty(certainty),
     )
     _apply(entry, scale(per100_of(food), grams))
     s.add(entry)
@@ -122,7 +125,10 @@ def update_entry(
     eaten_at: datetime,
     food_day_override: date | None,
     note: str | None,
+    certainty: str | None = None,
 ) -> FoodLog:
+    """Save the entry editor's values. `certainty` None leaves the mark as it is;
+    certainty.NORMAL clears it."""
     entry = s.get(FoodLog, entry_id)
     if entry is None:
         raise ValueError("Entry not found")
@@ -145,6 +151,8 @@ def update_entry(
     entry.eaten_at = eaten_at
     entry.food_day_override = food_day_override
     entry.note = note or None
+    if certainty is not None:
+        entry.certainty = clean_certainty(certainty)
     return entry
 
 
@@ -168,6 +176,7 @@ def repeat_entry(s: Session, entry_id: int, *, eaten_at: datetime, tz: str) -> F
         unit_label=entry.unit_label,
         source=entry.source,
         note=entry.note,
+        certainty=entry.certainty,
     )
     _apply(
         repeat,

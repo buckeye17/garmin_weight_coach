@@ -243,6 +243,49 @@ def test_today_entries_show_their_purines(seeded):
     assert "purines not estimated yet" in rows
 
 
+def test_today_marks_rough_guesses(seeded, monkeypatch):
+    from gwc.db.models import FoodLog, LogSource
+    from gwc.db.session import session_scope
+    from gwc.db.types import utcnow
+    from gwc.web.components import describe
+    from gwc.web.components.common import to_picker, tz
+    from gwc.web.pages import today
+
+    at = utcnow()
+    with session_scope() as s:
+        entry = FoodLog(
+            eaten_at=at,
+            tz=str(tz()),
+            description="Potluck plate",
+            grams=500,
+            kcal=1400,
+            source=LogSource.AI,
+        )
+        s.add(entry)
+        s.flush()
+        entry_id = entry.id
+    plain = today.render_day(None, 0)
+    assert "~1,400" not in str(plain[8]) and "±" not in str(plain[12])
+
+    monkeypatch.setattr(today, "ctx", type("Ctx", (), {"triggered_id": "edit-save"})())
+    day, clock = to_picker(at)
+
+    def save(sure):
+        today.save_edit(1, None, entry_id, "500", "g", day, clock, "auto", "", sure, 0)
+
+    save("rough")
+    marked = today.render_day(None, 0)
+    assert "~1,400" in str(marked[8]) and "Rough guess" in str(marked[8])
+    assert "± 420 kcal" in str(marked[12])
+    save("normal")
+    assert "±" not in str(today.render_day(None, 0)[12])
+
+    # Only where something gets logged does a review card ask.
+    data, _when, _rest = _review_data()
+    for mode, asks in (("log", True), ("ask", True), ("library", False), ("recipe", False)):
+        assert ("ai-certainty" in str(describe.render_review(data, {}, mode, None)[0])) is asks
+
+
 def test_today_sick_switch_and_note(seeded):
     from datetime import timedelta
 
@@ -454,8 +497,10 @@ def _review_inputs(grams, included, saves, counts, nuts):
         [{"type": "ai-save-row", "index": i} for i in range(4)],
         [{"type": "ai-count", "index": i} for i in (1, 2)],
         [{"type": "ai-nut", "index": i, "key": k} for i in (1, 2) for k in keys],
+        [{"type": "ai-certainty", "index": i} for i in range(4)],
     ]
-    return [grams, included, saves, counts, nuts], ids
+    sure = ["normal", "rough", "normal", "normal"]  # the stew is a guess
+    return [grams, included, saves, counts, nuts, sure], ids
 
 
 def test_ai_review_callbacks(app, isolated_settings, monkeypatch):
@@ -490,12 +535,14 @@ def test_ai_review_callbacks(app, isolated_settings, monkeypatch):
         describe.update_totals(*values, *ids, data, None)
     )
     assert lines[0].startswith("300 kcal") and lines[1].startswith("1,000 kcal")
-    assert total == "2,050 kcal total" and label == "Log 4 items" and not disabled
+    # ± 30% of the stew's 300.
+    assert total == "2,050 ± 90 kcal total" and label == "Log 4 items" and not disabled
     assert save_label == "Save 4 to library" and effect is None
     assert edits["1"] == {
         "include": True,
         "save": False,
         "count": "1/2",
+        "certainty": "rough",
         "nuts": dict(zip(describe.NUTRIENT_KEYS, map(float, nuts[:7]), strict=True)),
     }
     none = [False] * 5
@@ -517,6 +564,7 @@ def test_ai_review_callbacks(app, isolated_settings, monkeypatch):
         picked = from_picker("2026-10-18", "07:45")
         assert all(r.eaten_at == picked for r in logged.values())
         stew = logged["Stew"]
+        assert stew.certainty == "rough" and logged["Rice"].certainty is None
         assert stew.kcal == 300 and stew.grams == 150 and stew.food_id is None
         assert stew.unit_label == "1/2 × 1 bowl (150 g)"
         assert logged["Mystery Wrap"].kcal == pytest.approx(450)
@@ -552,13 +600,14 @@ def test_ai_ask_preview_save_then_log(app, isolated_settings, monkeypatch):
     *_, today = describe.render_review(data, {}, "ask", None)
     assert today["so_far"]["kcal"] == 0
 
-    values = [[400], [True], [], [], []]
+    values = [[400], [True], [], [], [], ["rough"]]
     ids = [
         [{"type": "ai-grams", "index": 3}],
         [{"type": "ai-include", "index": 3}],
         [],
         [],
         [],
+        [{"type": "ai-certainty", "index": 3}],
     ]
     *_, effect, _edits = describe.update_totals(*values, *ids, data, today)
     assert "Adds 800 kcal to the 0 you've logged today" in str(effect)
@@ -576,6 +625,7 @@ def test_ai_ask_preview_save_then_log(app, isolated_settings, monkeypatch):
     with session_scope() as s:
         (entry,) = s.query(FoodLog).all()
         assert entry.food_id == row["food_id"] and entry.kcal == pytest.approx(800)
+        assert entry.certainty == "rough"  # kept after saving it to the library
         assert s.query(Food).count() == 1
 
 
@@ -610,13 +660,14 @@ def test_library_recipe_from_a_description(app, isolated_settings, monkeypatch):
 
     data, _when, _rest = _review_data()
     data = {**data, "items": data["items"][:2]}  # rice (300 g) and a stew estimate
-    values = [[150], [True, True], [], ["2"], [600, 30, 60, 15, 3, 6, 300]]
+    values = [[150], [True, True], [], ["2"], [600, 30, 60, 15, 3, 6, 300], []]
     ids = [
         [{"type": "ai-grams", "index": 0}],
         [{"type": "ai-include", "index": i} for i in (0, 1)],
         [],
         [{"type": "ai-count", "index": 1}],
         [{"type": "ai-nut", "index": 1, "key": k} for k in describe.NUTRIENT_KEYS],
+        [],  # ingredients aren't marked rough
     ]
     text = "Beef stew: rice and a bowl of stew. Serves 4."
 
@@ -638,10 +689,11 @@ def test_library_recipe_from_a_description(app, isolated_settings, monkeypatch):
         assert s.query(Food).count() == 2  # the ingredients joined the library
 
     # Building again reuses those foods.
-    values2 = [[150, 600], [True, True], [], [], []]
+    values2 = [[150, 600], [True, True], [], [], [], []]
     ids2 = [
         [{"type": "ai-grams", "index": i} for i in (0, 1)],
         [{"type": "ai-include", "index": i} for i in (0, 1)],
+        [],
         [],
         [],
         [],
@@ -651,7 +703,7 @@ def test_library_recipe_from_a_description(app, isolated_settings, monkeypatch):
     with session_scope() as s:
         assert s.query(Food).count() == 2
 
-    nothing = [[150], [False, False], [], ["2"], values[4]]
+    nothing = [[150], [False, False], [], ["2"], values[4], []]
     assert library.build_recipe(1, *nothing, *ids, data, text)[1] is not None
 
     # Saving the described recipe empties the panel and shows the list.

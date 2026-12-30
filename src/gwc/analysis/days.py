@@ -11,6 +11,7 @@ from gwc.analysis.exercise import manual_by_food_day, net_by_calendar_date
 from gwc.analysis.food_day import FoodDays
 from gwc.db.models import DailySummary
 from gwc.nutrition import log
+from gwc.nutrition.certainty import day_error_kcal
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,8 @@ class DayRecord:
     manual_exercise: float = 0.0
     # Marked sick: left out of projections and burn estimates (see tdee.py).
     sick: bool = False
+    # Typical error (kcal) that entries marked as rough guesses add to the intake.
+    guess_sd: float = 0.0
 
     @property
     def complete(self) -> bool:
@@ -91,6 +94,7 @@ def load_days(s: Session, tz: ZoneInfo, start: date, end: date) -> list[DayRecor
                 garmin_exercise=exercise.get(day, 0.0),
                 manual_exercise=manual.get(day, 0.0),
                 sick=day in sick,
+                guess_sd=day_error_kcal(es),
             )
         )
         day += timedelta(days=1)

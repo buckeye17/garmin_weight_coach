@@ -54,7 +54,7 @@ from gwc.coach.parse import (
     save_items,
 )
 from gwc.db.session import session_scope
-from gwc.nutrition import barcode, foods, log
+from gwc.nutrition import barcode, certainty, foods, log
 from gwc.nutrition.nutrients import BY_KEY, NUTRIENT_KEYS, add, per100_of, zero
 from gwc.nutrition.service import get_off, get_usda
 from gwc.web.components.common import (
@@ -103,9 +103,10 @@ PLACEHOLDERS = {
 HELP = {
     "log": "Claude matches each item to your library or USDA, and looks up chain restaurant "
     "items on the chain's site. For a place without published nutrition, take a photo of your "
-    "plate, or pick one from your gallery. For packaged food, scan the barcode (or type its "
-    "number above) or photograph the Nutrition Facts. Nothing is logged until you confirm, and "
-    "an item joins your library only if you tick Add to library.",
+    "plate, or pick one from your gallery. Food someone else made works the same way: guess, and "
+    "mark how sure you are, rather than skipping it. For packaged food, scan the barcode (or type "
+    "its number above) or photograph the Nutrition Facts. Nothing is logged until you confirm, "
+    "and an item joins your library only if you tick Add to library.",
     "ask": "Look up food the same way as logging it: describe it, add a photo, scan the "
     "barcode or photograph the label. Nothing is logged or saved unless you choose to.",
     "library": "Describe a food, scan its barcode (or type its number above) or photograph its "
@@ -444,6 +445,19 @@ def _checks(row: dict, mode: str, edit: dict, include: dmc.Checkbox) -> dmc.Grou
     return dmc.Group(children, gap="md")
 
 
+def _certainty_select(row: dict, edit: dict) -> dmc.Select:
+    """How sure the row's calories are, starting from Claude's judgment."""
+    return dmc.Select(
+        id={"type": "ai-certainty", "index": row["key"]},
+        data=certainty.OPTIONS,
+        value=edit.get("certainty") or row.get("certainty") or certainty.NORMAL,
+        allowDeselect=False,
+        size="xs",
+        w=178,  # leaves room for the button beside it on a phone
+        **{"aria-label": "How sure are these calories?"},
+    )
+
+
 def _item_card(row: dict, first: datetime, mode: str, edit: dict) -> dmc.Paper:
     key, source, error = row["key"], row.get("source"), row.get("error")
     editable = row.get("editable")
@@ -481,6 +495,8 @@ def _item_card(row: dict, first: datetime, mode: str, edit: dict) -> dmc.Paper:
         children.append(line)
     if row.get("basis"):
         children.append(dmc.Text(row["basis"], size="xs", c="dimmed"))
+    logs = mode in ("log", "ask")  # a library food or an ingredient has no guessed portion
+    sure = _certainty_select(row, edit) if logs else None
     if editable:
         children.append(_nutrient_inputs(row, edit.get("nuts") or {}))
         children.append(
@@ -505,6 +521,8 @@ def _item_card(row: dict, first: datetime, mode: str, edit: dict) -> dmc.Paper:
                 justify="space-between",
             )
         )
+        if sure is not None:
+            children.append(sure)
     else:
         children.append(dmc.Text(id={"type": "ai-kcal", "index": key}, size="xs", c="dimmed"))
         children.append(
@@ -527,14 +545,18 @@ def _item_card(row: dict, first: datetime, mode: str, edit: dict) -> dmc.Paper:
         )
         children.append(
             dmc.Group(
-                dmc.Button(
-                    "Use my own numbers",
-                    id={"type": "ai-override", "index": key},
-                    variant="subtle",
-                    color="gray",
-                    size="compact-xs",
-                ),
-                justify="flex-end",
+                [
+                    *([sure] if sure is not None else []),
+                    dmc.Button(
+                        "Use my own numbers",
+                        id={"type": "ai-override", "index": key},
+                        variant="subtle",
+                        color="gray",
+                        size="compact-xs",
+                        ml="auto",
+                    ),
+                ],
+                gap="xs",
             )
         )
     return dmc.Paper(dmc.Stack(children, gap=4), p="xs", withBorder=True)
@@ -969,15 +991,17 @@ REVIEW_VALUES = [
     ({"type": "ai-save-row", "index": ALL}, "checked"),
     ({"type": "ai-count", "index": ALL}, "value"),
     ({"type": "ai-nut", "index": ALL, "key": ALL}, "value"),
+    ({"type": "ai-certainty", "index": ALL}, "value"),
 ]
-REVIEW_FIELDS = ["grams", "include", "save", "count"]
+N_REVIEW = len(REVIEW_VALUES)
+REVIEW_FIELDS = {"grams": 0, "include": 1, "save": 2, "count": 3, "certainty": 5}
 
 
 def collect_edits(values: list, ids: list) -> dict[str, dict]:
-    """What's entered in each card, keyed by row key: grams, include, save, count, nuts."""
+    """What's entered in each card, keyed by row key: REVIEW_FIELDS and nuts."""
     edits: dict[str, dict] = {}
-    for field, vals, idents in zip(REVIEW_FIELDS, values[:4], ids[:4], strict=True):
-        for v, i in zip(vals or [], idents or [], strict=False):
+    for field, n in REVIEW_FIELDS.items():
+        for v, i in zip(values[n] or [], ids[n] or [], strict=False):
             edits.setdefault(str(i["index"]), {})[field] = v
     for v, i in zip(values[4] or [], ids[4] or [], strict=False):
         nuts = edits.setdefault(str(i["index"]), {}).setdefault("nuts", {})
@@ -993,6 +1017,7 @@ def chosen_rows(data: dict | None, edits: dict[str, dict]) -> list[dict]:
         if not e.get("include") or row.get("error"):
             continue
         save = bool(e.get("save"))
+        row = {**row, "certainty": e.get("certainty") or row.get("certainty")}
         if row.get("editable"):
             values = e.get("nuts") or {}
             if not values.get("kcal"):
@@ -1072,7 +1097,8 @@ def _plural(n: int, word: str) -> str:
     State("ai-today", "data"),
 )
 def update_totals(*args):
-    values, ids, (data, today) = list(args[:5]), list(args[5:10]), args[10:]
+    values, ids = list(args[:N_REVIEW]), list(args[N_REVIEW : 2 * N_REVIEW])
+    data, today = args[2 * N_REVIEW :]
     edits = collect_edits(values, ids)
     rows = {r["key"]: r for r in (data or {}).get("items", [])}
     lines = []
@@ -1088,10 +1114,11 @@ def update_totals(*args):
         )
     chosen = chosen_rows(data, edits)
     total = sum(r["totals"]["kcal"] for r in chosen)
+    error = sum(certainty.error_kcal(r["totals"]["kcal"], r["certainty"]) for r in chosen)
     savable = sum(1 for r in chosen if r.get("source") != "my_food")
     return (
         lines,
-        f"{total:,.0f} kcal total",
+        f"{total:,.0f}{certainty.plus_minus(error)} kcal total",
         f"Log {_plural(len(chosen), 'item')}",
         not chosen,
         f"Save {savable} to library" if savable else "Save to library",
@@ -1132,8 +1159,8 @@ def _logged_message(count: int, added: int, mode: str) -> list:
     prevent_initial_call=True,
 )
 def finish(_log, _save, _discard, *args):
-    values, ids = list(args[:5]), list(args[5:10])
-    data, mode, day, clock, done = args[10:]
+    values, ids = list(args[:N_REVIEW]), list(args[N_REVIEW : 2 * N_REVIEW])
+    data, mode, day, clock, done = args[2 * N_REVIEW :]
     if not data:
         raise PreventUpdate
     unchanged = [no_update] * 8

@@ -26,6 +26,7 @@ from gwc.analysis.tdee import (
     fit_start,
     garmin_tdee,
     linear_slope,
+    mean_guess_se,
 )
 from gwc.analysis.trend import (
     COAST_DAYS,
@@ -381,6 +382,23 @@ def test_calibrated_burn_shrugs_off_noisy_weigh_ins_and_gaps():
     assert abs(_calibrated(records, weighins).kcal - steady) < 75
 
 
+def test_rough_guesses_are_trusted_less_but_still_count():
+    records, weighins = _burning(60)
+    clean = _calibrated(records, weighins)
+    rough = [rec(i, kcal=2500, guess_sd=600 if i % 7 == 5 else 0) for i in range(60)]
+    est = _calibrated(rough, weighins)
+    # Right guesses give the same answer, held a little less firmly than weighed days
+    # and more firmly than days flagged as not fully logged.
+    assert est.kcal == pytest.approx(clean.kcal, abs=15)
+    flagged = [rec(i, kcal=2500, marked_incomplete=i % 7 == 5) for i in range(60)]
+    assert clean.se < est.se < _calibrated(flagged, weighins).se
+
+    exact, guessed = (adaptive_tdee(r[:-1], weighins, 7700) for r in (records, rough))
+    assert guessed.kcal == exact.kcal and guessed.days_used == exact.days_used
+    assert guessed.se > exact.se
+    assert mean_guess_se([rec(0, kcal=1, guess_sd=300), rec(1, kcal=1, guess_sd=400)]) == 250
+
+
 def test_calibrated_burn_skips_water_weight_after_starting_to_log():
     est = _calibrated(*_started_logging(50))
     # Eating 2,500 and losing 0.1 kg/day: 3,270 burned, despite the 2 kg drop at first.
@@ -436,6 +454,9 @@ def test_project_band_and_determinism():
     assert a.p10[0] == a.p90[0] == 120
     assert a.p10[-1] < a.expected[-1] < a.p90[-1]
     assert a.change_kg < 0
+    rough = project(**{**kwargs, "intake_guess_se": 300})
+    assert rough.expected == a.expected
+    assert rough.p90[-1] - rough.p10[-1] > a.p90[-1] - a.p10[-1]
     fixed = project(**{**kwargs, "intakes": None, "fixed_intake": 2500})
     assert fixed.intake_kcal == 2500
     with pytest.raises(ValueError):

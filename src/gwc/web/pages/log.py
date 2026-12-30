@@ -1,7 +1,8 @@
 """Log food: pick it from the library, or describe or scan a one-off (components/describe.py).
 
 `?day=YYYY-MM-DD` fills in a past food day (Today's "Add to this day"): new
-entries default to midday on it.
+entries default to midday on it. Meals weighed before and after eating have their own
+page (measured.py), one switch away.
 """
 
 import time
@@ -24,6 +25,7 @@ from gwc.web.components.log_modal import (
     log_modal,
     serving_summary,
 )
+from gwc.web.components.open_meals import EATEN, mode_switch, open_meal_notice
 from gwc.web.format import fmt_day
 
 SOURCE_BADGE = {FoodSource.USDA: "USDA", FoodSource.CUSTOM: "Mine", FoodSource.RECIPE: "Recipe"}
@@ -155,6 +157,8 @@ def layout(day: str | None = None, **_kwargs):
     return dmc.Stack(
         [
             page_header("Log food", "tabler:circle-plus", subtitle, back),
+            mode_switch(EATEN, filling.isoformat() if filling else None),
+            open_meal_notice(),
             dmc.Alert(
                 id="logm-result",
                 color="brand",

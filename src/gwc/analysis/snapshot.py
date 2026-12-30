@@ -66,6 +66,11 @@ class Snapshot:
         return [d.kcal for d in self.typical7 if d.complete]
 
     @property
+    def intakes7_guess_se(self) -> float:
+        """How far rough guesses may put the mean of `intakes7` off (kcal/day)."""
+        return tdee.mean_guess_se([d for d in self.typical7 if d.complete])
+
+    @property
     def recent_intakes(self) -> list[float]:
         """Intake on complete days of `last7`, sick days included: what you actually ate."""
         return [d.kcal for d in self.last7 if d.complete]

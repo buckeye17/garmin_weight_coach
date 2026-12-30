@@ -14,7 +14,7 @@ from gwc.db.migrate import upgrade
 from gwc.db.models import Food, FoodLog, FoodSource, GoutProfile, LogSource
 from gwc.db.session import session_scope
 from gwc.gout.profiles import save_profile
-from gwc.nutrition import foods, log
+from gwc.nutrition import certainty, foods, log
 from gwc.nutrition.nutrients import scale
 from gwc.nutrition.usda import (
     Serving,
@@ -251,6 +251,7 @@ def test_update_and_delete_entry(db):
         entry = log.log_food(
             s, food_id=egg.id, amount=1, unit="g", eaten_at=utc(2026, 10, 20, 6, 0), tz="UTC"
         )
+        entry.certainty = "rough"
         entry_id = entry.id
     with session_scope() as s:
         updated = log.update_entry(
@@ -264,6 +265,7 @@ def test_update_and_delete_entry(db):
         )
         assert updated.kcal == pytest.approx(214.5)
         assert updated.food_day_override == date(2026, 10, 19)
+        assert updated.certainty == "rough"  # left alone unless given
     with session_scope() as s:
         log.delete_entry(s, entry_id)
     with session_scope() as s:
@@ -745,3 +747,27 @@ def test_amount_box_helpers(db):
         )
         labels = [o["label"] for o in unit_select_data(recipe)]
         assert labels == ["× whole recipe", "g", "oz"]
+
+
+def test_certainty_of_entries_and_days():
+    def entry(kcal, mark=None):
+        return FoodLog(kcal=kcal, certainty=mark)
+
+    assert certainty.day_error_kcal([entry(2000), entry(300)]) == 0
+    assert certainty.day_error_kcal([entry(1000), entry(1400, "rough")]) == pytest.approx(420)
+    # Itemizing one plate doesn't make it any surer.
+    split = [entry(280, "rough") for _ in range(5)]
+    assert certainty.day_error_kcal(split) == pytest.approx(420)
+    assert certainty.day_error_kcal([entry(500, "very_rough")]) == pytest.approx(300)
+    assert certainty.plus_minus(424) == " ± 420" and certainty.plus_minus(0) == ""
+    assert [certainty.clean(v) for v in ("rough", "normal", None, "?")] == ["rough"] + [None] * 3
+
+
+def test_repeating_an_entry_keeps_its_certainty(db):
+    with session_scope() as s:
+        egg = _egg(s)
+        at = utc(2026, 10, 20, 6, 0)
+        old = log.log_food(
+            s, food_id=egg.id, amount=80, unit="g", eaten_at=at, tz="UTC", certainty="rough"
+        )
+        assert log.repeat_entry(s, old.id, eaten_at=at, tz="UTC").certainty == "rough"

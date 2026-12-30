@@ -335,6 +335,16 @@ def test_data_tools(db, clock):
 
     entries = json.loads(tools["get_food_entries"].call({"food_day": "2026-10-19"}))
     assert entries["entries"][0]["food"] == "Oats"
+    assert "certainty" not in entries["entries"][0]
+    assert entries["kcal_plus_minus_from_rough_guesses"] == 0
+    with session_scope() as s:
+        s.get(FoodLog, entries["entries"][0]["entry_id"]).certainty = "very_rough"
+    entries = json.loads(tools["get_food_entries"].call({"food_day": "2026-10-19"}))
+    assert entries["entries"][0]["certainty"] == "very_rough"
+    assert entries["kcal_plus_minus_from_rough_guesses"] == 1500  # 60% of 2,500
+    marked = json.loads(tools["get_daily_nutrition"].call({"end_date": "2026-10-19"}))["days"][-1]
+    assert marked["status"] == "complete"
+    assert marked["kcal_plus_minus_from_rough_guesses"] == 1500
 
     trend = json.loads(tools["get_weight_trend"].call({"days": 5}))
     assert len(trend["days"]) == 5
@@ -611,6 +621,8 @@ def test_parse_restaurant_items(db, usda):
     # Not found: editable, weighed at the serving, prefilled with Claude's guess if any.
     assert guessed["editable"] and guessed["grams"] == 300
     assert parse.item_nutrients(guessed)["kcal"] == pytest.approx(900)
+    # Claude's guess counts as rough; numbers the user will type from the menu don't.
+    assert [r["certainty"] for r in (found, guessed, blank)] == ["normal", "rough", "normal"]
     assert blank["editable"] and blank["per100"] is None and blank["grams"] == 250
 
     with session_scope() as s:
@@ -683,6 +695,7 @@ def test_parse_plate_photo(db, usda):
     with session_scope() as s:
         rows = s.query(FoodLog).order_by(FoodLog.id).all()
         assert [r.kcal for r in rows] == pytest.approx([900, 120])
+        assert [r.certainty for r in rows] == ["rough", "rough"]  # sized from a photo
         assert rows[0].note == "Estimated by Claude · From photo: pad thai"
         assert rows[0].food_id is None and s.query(Food).count() == 0  # not saved as foods
 
