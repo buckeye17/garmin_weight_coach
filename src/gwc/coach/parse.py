@@ -71,9 +71,9 @@ MEASURED_INTRO = (
     "starting amounts, not what I ate. Itemize each ingredient on its own, with the amount I'm "
     "starting with, and leave the amount out of its description. Don't add cooking fat or "
     "anything else I didn't list. Where I give no "
-    "amount, set amount_given to false and use one standard serving. The app "
-    "leaves that starting amount blank for me to fill in, so don't say you set one. The weighing settles the "
-    "portion, so judge certainty only by how well the food's nutrition is known.\n\n"
+    "amount, set amount_given to false and use one standard serving. The app leaves that "
+    "starting amount blank for me to fill in, so don't say you set one. The weighing settles "
+    "the portion, so judge certainty only by how well the food's nutrition is known.\n\n"
 )
 MAX_THREAD_MESSAGES = 24  # the first message, then the most recent turns
 
