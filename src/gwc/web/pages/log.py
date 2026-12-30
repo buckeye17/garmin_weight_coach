@@ -1,8 +1,8 @@
 """Log food: pick it from the library, or describe or scan a one-off (components/describe.py).
 
 `?day=YYYY-MM-DD` fills in a past food day (Today's "Add to this day"): new
-entries default to midday on it. Meals weighed before and after eating have their own
-page (measured.py), one switch away.
+entries default to midday on it. The switch at the top turns the page to meals weighed
+before and after eating (components/measured.py); `?meal=ID` opens an unfinished one.
 """
 
 import time
@@ -10,7 +10,7 @@ from datetime import date
 
 import dash
 import dash_mantine_components as dmc
-from dash import ALL, Input, Output, callback, no_update
+from dash import ALL, Input, Output, State, callback, no_update
 from dash.exceptions import PreventUpdate
 
 from gwc.analysis.food_day import current_food_day
@@ -25,7 +25,8 @@ from gwc.web.components.log_modal import (
     log_modal,
     serving_summary,
 )
-from gwc.web.components.open_meals import EATEN, mode_switch, open_meal_notice
+from gwc.web.components.measured import LOG, MEASURE, NEW, meal_panel, mode_switch
+from gwc.web.components.open_meals import open_meal_notice
 from gwc.web.format import fmt_day
 
 SOURCE_BADGE = {FoodSource.USDA: "USDA", FoodSource.CUSTOM: "Mine", FoodSource.RECIPE: "Recipe"}
@@ -138,8 +139,11 @@ def _library_tab() -> dmc.Stack:
     )
 
 
-def layout(day: str | None = None, **_kwargs):
+def layout(day: str | None = None, meal: str | None = None, **_kwargs):
     filling = past_day(day)
+    measured = bool(meal and meal.isdigit())
+    want = int(meal) if measured else NEW if filling else None
+    mode = MEASURE if measured else LOG
     if filling:
         subtitle = f"Adding to {fmt_day(filling)}."
         back = dmc.Anchor(
@@ -157,8 +161,9 @@ def layout(day: str | None = None, **_kwargs):
     return dmc.Stack(
         [
             page_header("Log food", "tabler:circle-plus", subtitle, back),
-            mode_switch(EATEN, filling.isoformat() if filling else None),
-            open_meal_notice(),
+            mode_switch(measured),
+            dmc.Box(open_meal_notice(), id="open-meals-box", display="none" if measured else None),
+            meal_panel(measured, want, filling),
             dmc.Alert(
                 id="logm-result",
                 color="brand",
@@ -184,7 +189,7 @@ def layout(day: str | None = None, **_kwargs):
                     ),
                     dmc.TabsPanel(_library_tab(), value="library"),
                     dmc.TabsPanel(
-                        dmc.Box(describe_panel("log", filling), pt="sm"), value="describe"
+                        dmc.Box(describe_panel(mode, filling), pt="sm"), value="describe"
                     ),
                 ],
                 id="log-tabs",
@@ -239,11 +244,12 @@ def list_mine(query, sort, category, tab, _done, _cats_saved, _ai_done):
 @callback(
     Output("logm-open", "data", allow_duplicate=True),
     Input({"type": "my-food", "index": ALL}, "n_clicks"),
+    State("log-mode", "value"),
     prevent_initial_call=True,
 )
-def pick_mine(_clicks):
+def pick_mine(_clicks, mode=LOG):
     clicked = triggered_click()
-    if clicked is None:
+    if clicked is None or mode == MEASURE:  # it joins the meal instead
         raise PreventUpdate
     return {"food_id": clicked["index"], "nonce": time.time()}
 
@@ -251,7 +257,7 @@ def pick_mine(_clicks):
 dash.register_page(
     __name__,
     path="/log",
-    redirect_from=["/add"],
+    redirect_from=["/add", "/log/measured"],
     name="Log food",
     title="Log food · Weight Coach",
     order=1,

@@ -66,6 +66,15 @@ RECIPE_INTRO = (
     "so). Don't add cooking fat or anything else I didn't list, and leave eaten_at null. "
     "The number of servings or the cooked weight, if I give them, aren't ingredients.\n\n"
 )
+MEASURED_INTRO = (
+    "I'm weighing this before I eat and will weigh what's left afterwards, so these are "
+    "starting amounts, not what I ate. Itemize each ingredient on its own, with the amount I'm "
+    "starting with, and leave the amount out of its description. Don't add cooking fat or "
+    "anything else I didn't list. Where I give no "
+    "amount, set amount_given to false and use one standard serving. The app "
+    "leaves that starting amount blank for me to fill in, so don't say you set one. The weighing settles the "
+    "portion, so judge certainty only by how well the food's nutrition is known.\n\n"
+)
 MAX_THREAD_MESSAGES = 24  # the first message, then the most recent turns
 
 RESTAURANT_SCHEMA: dict[str, Any] = {
@@ -146,6 +155,11 @@ ITEMS_SCHEMA: dict[str, Any] = {
                         "description": "Human amount, e.g. '2 large', '1 slice', '1.5 cups'",
                     },
                     "grams": {"type": "number", "description": "Total grams eaten"},
+                    "amount_given": {
+                        "type": "boolean",
+                        "description": "Whether the user said how much, rather than you "
+                        "choosing or judging the amount",
+                    },
                     "eaten_at": {
                         "anyOf": [{"type": "string"}, {"type": "null"}],
                         "description": "Local time YYYY-MM-DDTHH:MM, or null if not mentioned",
@@ -208,6 +222,7 @@ ITEMS_SCHEMA: dict[str, Any] = {
                     "fdc_id",
                     "amount_label",
                     "grams",
+                    "amount_given",
                     "eaten_at",
                     "estimate",
                     "restaurant",
@@ -316,6 +331,7 @@ def resolve_items(
             "description": item.get("description") or "",
             "amount_label": item.get("amount_label") or f"{grams:.0f} g",
             "grams": round(grams, 1),
+            "amount_given": item.get("amount_given", True),
             "eaten_at": _parse_time(item.get("eaten_at"), tz, now, default_at).isoformat(),
             "source": item.get("source"),
             "food_id": None,
@@ -458,11 +474,13 @@ def parse_description(
     photo: str | None = None,
     day: date | None = None,
     recipe: bool = False,
+    measured: bool = False,
 ) -> dict:
     """Run Claude over `text` and an optional plate `photo` (a data: URL).
 
     `day` is a past food day being filled in: times without a date fall on it.
     `recipe` means `text` lists a recipe's ingredients, to save rather than log.
+    `measured` means its amounts are what's there before eating (nutrition/open_meals.py).
     Returns the review rows and what Claude said (see `_turn_result`).
     """
     images = [image_from_data_url(photo)] if photo else []
@@ -474,12 +492,18 @@ def parse_description(
             f"I'm filling in {default_at:%A %Y-%m-%d}, a past day: times I give without a "
             "date are on that day.\n\n"
         )
+    if recipe:
+        ask = f"{RECIPE_INTRO}Recipe:\n{what}"
+    elif measured:
+        ask = f"{MEASURED_INTRO}What I'm starting with:\n{what}"
+    else:
+        ask = f"What I ate:\n{what}"
     prompt = (
         _time_line(tz, now)
         + "\n\n"
         + past
         + ("A photo of my plate is attached.\n\n" if images else "")
-        + (RECIPE_INTRO + f"Recipe:\n{what}" if recipe else f"What I ate:\n{what}")
+        + ask
     )
     lookup = FoodLookup()
     first = [{"role": "user", "content": prompt}]
@@ -820,6 +844,59 @@ def retime(rows: list[dict[str, Any]], first: datetime, at: datetime) -> list[di
     ]
 
 
+def log_row(s: Session, row: dict[str, Any], tz: ZoneInfo) -> FoodLog | None:
+    """Log one reviewed row (see `confirm_items`); None if there's nothing to log."""
+    grams = float(row.get("grams") or 0)
+    if row.get("error") or grams <= 0:
+        return None
+    if row.get("editable") and not row.get("totals") and not row.get("per100"):
+        return None  # nothing entered for it
+    totals = _totals(row, grams)
+    eaten_at = datetime.fromisoformat(row["eaten_at"])
+    label = row.get("amount_label") or f"{grams:.0f} g"
+    source = LogSource.SEARCH if row.get("source") == "barcode" else LogSource.AI
+    note = None
+    if row.get("origin") in ("scan", "label"):
+        note = row.get("description") or None  # "Barcode …", "Nutrition label"
+    elif row.get("description"):
+        note = f"From{' photo' if row.get('photo') else ''}: {row['description']}"
+    if where := provenance(row, totals):
+        note = f"{note} · {where}" if note else where
+    food_id = row.get("food_id")
+    if row.get("save"):
+        food_id = save_row_food(s, row, totals, grams).id
+    if food_id:
+        entry = log_food(
+            s,
+            food_id=food_id,
+            amount=grams,
+            unit="g",
+            eaten_at=eaten_at,
+            tz=str(tz),
+            source=source,
+            note=note,
+            certainty=row.get("certainty"),
+        )
+        entry.unit_label = f"{label} ({grams:.0f} g)"
+        return entry
+    if row.get("source") == "estimate":
+        note = "Estimated by Claude" + (f" · {note}" if note else "")
+    entry = FoodLog(
+        eaten_at=eaten_at,
+        tz=str(tz),
+        description=(row.get("name") or "Food")[:255],
+        grams=grams,
+        amount=grams,
+        unit_label=f"{label} ({grams:.0f} g)",
+        source=source,
+        note=note,
+        certainty=certainty.clean(row.get("certainty")),
+        **{k: round(v, 3) for k, v in totals.items()},
+    )
+    s.add(entry)
+    return entry
+
+
 def confirm_items(s: Session, rows: list[dict[str, Any]], tz: ZoneInfo) -> int:
     """Log the reviewed rows; returns how many were logged.
 
@@ -827,56 +904,6 @@ def confirm_items(s: Session, rows: list[dict[str, Any]], tz: ZoneInfo) -> int:
     added to the library first and logged as that food; any other row without a
     library food is logged as a snapshot.
     """
-    logged = 0
-    for row in rows:
-        grams = float(row.get("grams") or 0)
-        if row.get("error") or grams <= 0:
-            continue
-        if row.get("editable") and not row.get("totals") and not row.get("per100"):
-            continue  # nothing entered for it
-        totals = _totals(row, grams)
-        eaten_at = datetime.fromisoformat(row["eaten_at"])
-        label = row.get("amount_label") or f"{grams:.0f} g"
-        source = LogSource.SEARCH if row.get("source") == "barcode" else LogSource.AI
-        note = None
-        if row.get("origin") in ("scan", "label"):
-            note = row.get("description") or None  # "Barcode …", "Nutrition label"
-        elif row.get("description"):
-            note = f"From{' photo' if row.get('photo') else ''}: {row['description']}"
-        if where := provenance(row, totals):
-            note = f"{note} · {where}" if note else where
-        food_id = row.get("food_id")
-        if row.get("save"):
-            food_id = save_row_food(s, row, totals, grams).id
-        if food_id:
-            entry = log_food(
-                s,
-                food_id=food_id,
-                amount=grams,
-                unit="g",
-                eaten_at=eaten_at,
-                tz=str(tz),
-                source=source,
-                note=note,
-                certainty=row.get("certainty"),
-            )
-            entry.unit_label = f"{label} ({grams:.0f} g)"
-        else:
-            if row.get("source") == "estimate":
-                note = "Estimated by Claude" + (f" · {note}" if note else "")
-            entry = FoodLog(
-                eaten_at=eaten_at,
-                tz=str(tz),
-                description=(row.get("name") or "Food")[:255],
-                grams=grams,
-                amount=grams,
-                unit_label=f"{label} ({grams:.0f} g)",
-                source=source,
-                note=note,
-                certainty=certainty.clean(row.get("certainty")),
-                **{k: round(v, 3) for k, v in totals.items()},
-            )
-            s.add(entry)
-        logged += 1
+    logged = sum(1 for row in rows if log_row(s, row, tz) is not None)
     s.flush()
     return logged

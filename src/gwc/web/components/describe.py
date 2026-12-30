@@ -10,6 +10,8 @@ one review list, and the page's mode decides what its buttons do with them:
 - "ask": show how the rows would change today's totals, then log or save them.
 - "library": save the included rows to the library.
 - "recipe": the included rows become a recipe's ingredients (pages/library.py builds it).
+- "measure": the included rows join a meal weighed before and after eating, their amounts
+  being what's there at the start (components/measured.py adds them).
 
 The user can reply to what Claude found: question a number, change an item or answer
 a question it asked. Claude returns only what changes, and nothing is logged until
@@ -90,6 +92,7 @@ SOURCE_COLORS = {
 }
 SHORT_LABELS = {"kcal": "Calories", "sodium_mg": "Sodium (mg)"}
 BARCODE_TEXT = re.compile(r"\d{8,14}")
+WEIGHT_TEXT = re.compile(r"[\d.,]+ ?(g|oz)")  # an amount that's a weight, not a serving
 
 PLACEHOLDERS = {
     "log": "e.g. 2 scrambled eggs in butter and a slice of sourdough at 1:30am, plus a large "
@@ -97,6 +100,7 @@ PLACEHOLDERS = {
     "ask": "e.g. a Chick-fil-A spicy deluxe sandwich and medium fries — or 2 slices of "
     "pepperoni pizza",
     "library": "e.g. Fage 2% Greek yogurt, or a Panera broccoli cheddar soup in a bread bowl",
+    "measure": "e.g. 60 g Honey Nut Cheerios and 300 g 2% milk",
     "recipe": "e.g. Turkey chili: 1 lb 93% lean ground turkey, 2 cans kidney beans (drained), "
     "1 can diced tomatoes, 1 onion, 1 tbsp olive oil, 2 tbsp chili powder. Makes 6 servings.",
 }
@@ -112,12 +116,21 @@ HELP = {
     "library": "Describe a food, scan its barcode (or type its number above) or photograph its "
     "Nutrition Facts. Check the numbers, then save. Rename or categorize it in the list "
     "afterwards.",
+    "measure": "Describe what you're about to eat, with the starting weights if you have them, or "
+    "scan it. Check the items, then Add to meal: that saves them, and you can come back to enter "
+    "what's left. An item joins your library only if you tick Add to library.",
     "recipe": "List the ingredients with the amounts for the whole batch, or scan their "
     "barcodes or photograph their labels. Claude matches each to your library or USDA. Check "
     "the amounts, then Build recipe to name it and set servings. Ingredients that aren't in "
     "your library yet are added to it.",
 }
-GO_LABELS = {"log": "Itemize", "ask": "Look up", "library": "Look up", "recipe": "Itemize"}
+GO_LABELS = {
+    "log": "Itemize",
+    "ask": "Look up",
+    "library": "Look up",
+    "recipe": "Itemize",
+    "measure": "Itemize",
+}
 
 
 def _input_button(label: str, id: str, icon_name: str) -> dmc.Button:
@@ -140,7 +153,7 @@ def describe_panel(mode: str, day: date | None = None) -> dmc.Stack:
             id="ai-save",
             variant="light" if mode == "ask" else "filled",
             leftSection=icon("tabler:books", 16),
-            **({"display": "none"} if mode in ("log", "recipe") else {}),
+            **({"display": "none"} if mode in ("log", "recipe", "measure") else {}),
         )
     )
     actions.append(
@@ -153,10 +166,18 @@ def describe_panel(mode: str, day: date | None = None) -> dmc.Stack:
     )
     actions.append(
         dmc.Button(
+            "Add to meal",
+            id="ai-meal",
+            leftSection=icon("tabler:scale", 16),
+            **({"display": "none"} if mode != "measure" else {}),
+        )
+    )
+    actions.append(
+        dmc.Button(
             "Log items",
             id="ai-confirm",
             leftSection=icon("tabler:check", 16),
-            **({"display": "none"} if mode in ("library", "recipe") else {}),
+            **({"display": "none"} if mode in ("library", "recipe", "measure") else {}),
         )
     )
     return dmc.Stack(
@@ -211,7 +232,9 @@ def describe_panel(mode: str, day: date | None = None) -> dmc.Stack:
                                 gap=4,
                                 wrap="nowrap",
                                 # Not how a library food or a recipe comes in.
-                                **({} if mode in ("log", "ask") else {"display": "none"}),
+                                **(
+                                    {} if mode in ("log", "ask", "measure") else {"display": "none"}
+                                ),
                             ),
                             _input_button("Barcode", "ai-scan-open", "tabler:barcode"),
                             _input_button("Label", "ai-label-open", "tabler:file-description"),
@@ -271,7 +294,12 @@ def describe_panel(mode: str, day: date | None = None) -> dmc.Stack:
             dmc.Box(id="ai-effect"),
             dmc.Group(
                 [
-                    dmc.Text(id="ai-total", size="sm", fw=600),
+                    dmc.Text(
+                        id="ai-total",
+                        size="sm",
+                        fw=600,
+                        **({"display": "none"} if mode == "measure" else {}),
+                    ),
                     dmc.Group(actions, gap="xs", justify="flex-end"),
                 ],
                 id="ai-actions",
@@ -428,12 +456,12 @@ def _later(when: datetime, first: datetime) -> str | None:
 
 
 def _checks(row: dict, mode: str, edit: dict, include: dmc.Checkbox) -> dmc.Group:
-    """Include, plus Add to library on the Log page (a library food is already there)."""
+    """Include, plus Add to library when logging (a library food is already there)."""
     children = [include]
     if row.get("source") == "my_food":
         if mode != "ask":
             children.append(dmc.Text("In your library", size="xs", c="dimmed"))
-    elif mode == "log":
+    elif mode in ("log", "measure"):
         children.append(
             dmc.Checkbox(
                 id={"type": "ai-save-row", "index": row["key"]},
@@ -455,6 +483,56 @@ def _certainty_select(row: dict, edit: dict) -> dmc.Select:
         size="xs",
         w=178,  # leaves room for the button beside it on a phone
         **{"aria-label": "How sure are these calories?"},
+    )
+
+
+def portion_text(row: dict) -> str:
+    """What an editable row's nutrients are for: '1 bowl (350 g)', '350 g', '1 serving'."""
+    label, grams = row["amount_label"], row.get("grams")
+    if not grams:
+        return label
+    return f"{grams:,.0f} g" if WEIGHT_TEXT.fullmatch(label) else f"{label} ({grams:,.0f} g)"
+
+
+def _start_input(row: dict, edit: dict) -> dmc.Group:
+    """Before & after: what's there at the start, blank unless the user said how much.
+
+    A weight, or a number of portions when a portion's weight isn't known.
+    """
+    said = row.get("origin") == "parse" and row.get("amount_given", True)
+    if row.get("editable") and not row.get("grams"):
+        field = dmc.TextInput(
+            id={"type": "ai-count", "index": row["key"]},
+            value=edit.get("count", "1"),
+            w=64,
+            size="xs",
+            inputProps={"autoComplete": "off", "aria-label": "Portions at the start"},
+        )
+        after = f"× {row['amount_label']}"
+    else:
+        grams = edit.get("grams", row["grams"])
+        if not said and grams == row["grams"]:
+            grams = None  # Claude's or the label's serving, not something weighed
+        field = dmc.NumberInput(
+            id={"type": "ai-grams", "index": row["key"]},
+            value=grams,
+            min=0,
+            step=5,
+            suffix=" g",
+            w=96,
+            size="xs",
+            placeholder="? g",
+            inputProps={"inputMode": "decimal", "aria-label": "Starting weight"},
+        )
+        after = None
+    return dmc.Group(
+        [
+            dmc.Text("Start", size="xs", fw=500),
+            field,
+            *([dmc.Text(after, size="xs", c="dimmed")] if after else []),
+        ],
+        gap=6,
+        wrap="nowrap",
     )
 
 
@@ -495,54 +573,58 @@ def _item_card(row: dict, first: datetime, mode: str, edit: dict) -> dmc.Paper:
         children.append(line)
     if row.get("basis"):
         children.append(dmc.Text(row["basis"], size="xs", c="dimmed"))
-    logs = mode in ("log", "ask")  # a library food or an ingredient has no guessed portion
+    logs = mode in (
+        "log",
+        "ask",
+        "measure",
+    )  # a library food or an ingredient has no guessed portion
     sure = _certainty_select(row, edit) if logs else None
     if editable:
+        if mode == "measure":
+            text = f"Nutrition for {portion_text(row)}:"
+            children.append(dmc.Text(text, size="xs", c="dimmed"))
         children.append(_nutrient_inputs(row, edit.get("nuts") or {}))
-        children.append(
-            dmc.Group(
+        if mode == "measure":  # every weight input needs a line for update_totals to fill
+            if row.get("grams"):
+                line = dmc.Text(id={"type": "ai-kcal", "index": key}, display="none")
+                children.append(line)
+            portions = _start_input(row, edit)
+        else:
+            portions = dmc.Group(
                 [
-                    dmc.Group(
-                        [
-                            dmc.TextInput(
-                                id={"type": "ai-count", "index": key},
-                                value=edit.get("count", "1"),
-                                w=64,
-                                size="xs",
-                                inputProps={"autoComplete": "off", "aria-label": "Portions"},
-                            ),
-                            dmc.Text(f"× {row['amount_label']}", size="xs", c="dimmed"),
-                        ],
-                        gap=6,
-                        wrap="nowrap",
+                    dmc.TextInput(
+                        id={"type": "ai-count", "index": key},
+                        value=edit.get("count", "1"),
+                        w=64,
+                        size="xs",
+                        inputProps={"autoComplete": "off", "aria-label": "Portions"},
                     ),
-                    _checks(row, mode, edit, include),
+                    dmc.Text(f"× {row['amount_label']}", size="xs", c="dimmed"),
                 ],
-                justify="space-between",
+                gap=6,
+                wrap="nowrap",
             )
-        )
+        checks = _checks(row, mode, edit, include)
+        children.append(dmc.Group([portions, checks], justify="space-between"))
         if sure is not None:
             children.append(sure)
     else:
         children.append(dmc.Text(id={"type": "ai-kcal", "index": key}, size="xs", c="dimmed"))
-        children.append(
-            dmc.Group(
-                [
-                    dmc.NumberInput(
-                        id={"type": "ai-grams", "index": key},
-                        value=edit.get("grams", row["grams"]),
-                        min=0,
-                        step=5,
-                        suffix=" g",
-                        w=120,
-                        size="xs",
-                        inputProps={"inputMode": "decimal"},
-                    ),
-                    _checks(row, mode, edit, include),
-                ],
-                justify="space-between",
+        if mode == "measure":
+            amount = _start_input(row, edit)
+        else:
+            amount = dmc.NumberInput(
+                id={"type": "ai-grams", "index": key},
+                value=row["grams"] if edit.get("grams") is None else edit["grams"],
+                min=0,
+                step=5,
+                suffix=" g",
+                w=120,
+                size="xs",
+                inputProps={"inputMode": "decimal"},
             )
-        )
+        checks = _checks(row, mode, edit, include)
+        children.append(dmc.Group([amount, checks], justify="space-between"))
         children.append(
             dmc.Group(
                 [
@@ -735,9 +817,10 @@ def start_parse(_clicks, text, photo, data, day_value, mode=None):
         items, note, target = lookup_barcode(text, None, data, day_value)
         found = items is not no_update
         return no_update, True, "none", "", note, items, target, "" if found else no_update
-    zone, at, day, recipe = tz(), now(), _day(day_value), mode == "recipe"
+    zone, at, day = tz(), now(), _day(day_value)
+    recipe, measured = mode == "recipe", mode == "measure"
     job = get_jobs().start(
-        "parse", lambda j: parse_description(text, zone, at, j, image, day, recipe)
+        "parse", lambda j: parse_description(text, zone, at, j, image, day, recipe, measured)
     )
     activity = "Looking at your photo…" if image else "Reading your description…"
     job_ref = {"id": job.id, "kind": "parse"}
@@ -933,7 +1016,7 @@ def today_so_far() -> dict:
     Output("ai-today", "data"),
     Input("ai-items", "data"),
     State("ai-edits", "data"),
-    State("ai-mode", "data"),
+    Input("ai-mode", "data"),
     State("ai-first", "data"),
 )
 def render_review(data, edits, mode, shown_first):
@@ -952,7 +1035,7 @@ def render_review(data, edits, mode, shown_first):
     children += [_item_card(r, first, mode, edits.get(str(r["key"]), {})) for r in items]
     # The picker follows the meal's first item; adding a later scan leaves the user's choice.
     picker = to_picker(first) if first.isoformat() != shown_first else (no_update, no_update)
-    when = "none" if mode in ("library", "recipe") else "block"  # nothing is logged
+    when = "none" if mode in ("library", "recipe", "measure") else "block"  # nothing is logged
     today = today_so_far() if mode == "ask" else no_update
     return children, "flex", when, *picker, first.isoformat(), today
 

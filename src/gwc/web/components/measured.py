@@ -1,9 +1,12 @@
-"""Log a meal from what was there before eating and what's left after (nutrition/open_meals.py).
+"""Before & after: the Log page's other way of entering amounts (nutrition/open_meals.py).
 
-Every change is saved as it's made, so the page can be closed between the two weighings;
-Today and Log show the unfinished meal until it's logged. An ingredient can be entered as
-the amount eaten instead. `?meal=ID` opens a given unfinished meal, and `?day=YYYY-MM-DD`
-starts one on a past food day.
+`mode_switch` changes the page in place. The library list and the describe-or-scan panel
+stay as they are, along with anything typed or found there; in this mode what's picked or
+itemized goes into the meal card instead of being logged.
+
+Every change to the meal is saved as it's made, so the page can be closed between the two
+weighings; Today and Log show the unfinished meal until it's logged. An ingredient can be
+entered as the amount eaten instead.
 
 `mm-want` is the meal asked for (an id, NEW, or None for the last one started) and `mm-id`
 the one shown. Amounts save without redrawing the list, which would take the focus out of
@@ -11,9 +14,9 @@ the box being typed in; `mm-rev` is bumped when the list itself changes.
 """
 
 import json
+import re
 from datetime import date
 
-import dash
 import dash_mantine_components as dmc
 from dash import (
     ALL,
@@ -28,31 +31,38 @@ from dash import (
 )
 from dash.exceptions import PreventUpdate
 
-from gwc.analysis.units import food_unit
-from gwc.coach.parse import default_eaten_at
+from gwc.analysis.units import food_unit, g_to
+from gwc.coach.parse import default_eaten_at, first_eaten_at, save_items
 from gwc.db.models import OpenMeal, OpenMealItem
 from gwc.db.session import session_scope
-from gwc.nutrition import foods, log, open_meals
-from gwc.nutrition.nutrients import add, zero
+from gwc.nutrition import certainty, foods, log, open_meals
+from gwc.nutrition.nutrients import NUTRIENT_KEYS, add, scale, zero
+from gwc.nutrition.open_meals import Ingredient
 from gwc.web.components.common import (
     amount_text,
     from_picker,
     icon,
     now,
-    page_header,
     prefill_amount,
     to_picker,
     triggered_click,
     tz,
-    unit_select_data,
     when_inputs,
 )
+from gwc.web.components.describe import (
+    HELP,
+    N_REVIEW,
+    PLACEHOLDERS,
+    REVIEW_VALUES,
+    WEIGHT_TEXT,
+    collect_edits,
+)
 from gwc.web.components.log_modal import preview_line
-from gwc.web.components.open_meals import MEASURED, meal_summary, mode_switch
-from gwc.web.format import fmt_day
-from gwc.web.pages.log import past_day
+from gwc.web.components.open_meals import meal_summary, show_open_meals
 
+LOG, MEASURE = "log", "measure"  # the switch's values, and the describe panel's modes
 NEW = "new"
+LEADING_WEIGHT = re.compile(r"^[\d.,]+ ?(g|grams|oz|ounces) (of )?", re.IGNORECASE)
 WEIGHED, BY_EATEN = "weighed", "eaten"
 # Long enough that one save finishes before the next digit's. Short enough that a number is
 # saved before a tap elsewhere can redraw the list or log the meal without it.
@@ -69,18 +79,58 @@ FIELDS = {
 }
 
 
-def layout(day: str | None = None, meal: str | None = None, **_kwargs):
-    filling = past_day(day)
-    want = NEW if filling else None
-    if meal and meal.isdigit():
-        want = int(meal)
-    subtitle = "Weigh it before you eat, then enter what's left."
-    if filling:
-        subtitle = f"Adding to {fmt_day(filling)}. {subtitle}"
+def mode_switch(measured: bool) -> dmc.SegmentedControl:
+    return dmc.SegmentedControl(
+        id="log-mode",
+        data=[
+            {"value": LOG, "label": "Amount eaten"},
+            {"value": MEASURE, "label": "Before & after"},
+        ],
+        value=MEASURE if measured else LOG,
+        fullWidth=True,
+        **{"aria-label": "How to enter amounts"},
+    )
+
+
+def meal_panel(shown: bool, want: int | str | None, day: date | None) -> dmc.Stack:
+    """The meal being weighed; `day` is a past food day being filled in."""
+    card = dmc.Card(
+        dmc.Stack(
+            [
+                dmc.Stack(id="mm-items", gap="sm"),
+                dmc.Stack(
+                    [
+                        when_inputs("mm"),
+                        dmc.Paper(dmc.Text(id="mm-total", size="sm"), p="xs", withBorder=True),
+                        dmc.Text(SAVED, id="mm-saved", size="xs", c="dimmed"),
+                        dmc.Text(id="mm-error", c="red", size="sm"),
+                        dmc.Group(
+                            [
+                                dcc.ConfirmDialogProvider(
+                                    dmc.Button("Discard", variant="subtle", color="red"),
+                                    id="mm-discard",
+                                    message="Discard this meal? Its saved amounts will be deleted.",
+                                ),
+                                dmc.Button(
+                                    "Log what I ate",
+                                    id="mm-finish",
+                                    leftSection=icon("tabler:check"),
+                                ),
+                            ],
+                            justify="space-between",
+                        ),
+                    ],
+                    id="mm-actions",
+                    gap="sm",
+                    display="none",
+                ),
+            ],
+            gap="sm",
+        ),
+        withBorder=True,
+    )
     return dmc.Stack(
         [
-            page_header("Log food", "tabler:circle-plus", subtitle),
-            mode_switch(MEASURED, filling.isoformat() if filling else None),
             dmc.Alert(
                 id="mm-result",
                 color="brand",
@@ -89,71 +139,68 @@ def layout(day: str | None = None, meal: str | None = None, **_kwargs):
                 withCloseButton=True,
                 icon=icon("tabler:circle-check"),
             ),
-            dmc.Card(
-                dmc.Stack(
-                    [
-                        dmc.Stack(id="mm-items", gap="sm"),
-                        dmc.Select(
-                            id="mm-food",
-                            label="Add an ingredient",
-                            placeholder="Search your foods and recipes",
-                            data=[],
-                            searchable=True,
-                            limit=100,
-                            nothingFoundMessage="Not in your library",
-                            leftSection=icon("tabler:search", 16),
-                        ),
-                        dmc.Text(
-                            [
-                                "Not there? ",
-                                dmc.Anchor("Add it to your library", href="/library", size="xs"),
-                                " first. This meal will still be here.",
-                            ],
-                            size="xs",
-                            c="dimmed",
-                        ),
-                        dmc.Stack(
-                            [
-                                when_inputs("mm"),
-                                dmc.Paper(
-                                    dmc.Text(id="mm-total", size="sm"), p="xs", withBorder=True
-                                ),
-                                dmc.Text(SAVED, id="mm-saved", size="xs", c="dimmed"),
-                                dmc.Text(id="mm-error", c="red", size="sm"),
-                                dmc.Group(
-                                    [
-                                        dcc.ConfirmDialogProvider(
-                                            dmc.Button("Discard", variant="subtle", color="red"),
-                                            id="mm-discard",
-                                            message="Discard this meal? Its saved amounts "
-                                            "will be deleted.",
-                                        ),
-                                        dmc.Button(
-                                            "Log what I ate",
-                                            id="mm-finish",
-                                            leftSection=icon("tabler:check"),
-                                        ),
-                                    ],
-                                    justify="space-between",
-                                ),
-                            ],
-                            id="mm-actions",
-                            gap="sm",
-                            display="none",
-                        ),
-                    ],
-                    gap="sm",
-                ),
-                withBorder=True,
-            ),
+            card,
             dmc.Stack(id="mm-others", gap="xs"),
             dcc.Store(id="mm-want", data=want),
             dcc.Store(id="mm-id"),
             dcc.Store(id="mm-rev", data=0),
-            dcc.Store(id="mm-day", data=filling.isoformat() if filling else None),
+            dcc.Store(id="mm-day", data=day.isoformat() if day else None),
+            dcc.Store(id="mm-added"),  # changes when something joins the meal
+            dcc.Store(id="mm-js"),
         ],
-        gap="md",
+        id="mm-panel",
+        gap="xs",
+        display="flex" if shown else "none",
+        style={"scrollMarginTop": 72},  # clear of the header
     )
+
+
+# In the browser, so the switch and what the page does can't disagree while a request is
+# out or after one fails.
+clientside_callback(
+    f"""function (mode) {{
+        const measure = mode === '{MEASURE}';
+        const text = {json.dumps({m: [PLACEHOLDERS[m], HELP[m]] for m in (LOG, MEASURE)})}[mode];
+        return [measure ? 'flex' : 'none', measure ? 'none' : 'block', mode, text[0], text[1],
+                measure ? 'none' : 'block', measure ? 'block' : 'none',
+                measure ? 'none' : 'block'];
+    }}""",
+    Output("mm-panel", "display"),
+    Output("open-meals-box", "display"),
+    Output("ai-mode", "data", allow_duplicate=True),
+    Output("ai-text", "placeholder", allow_duplicate=True),
+    Output("ai-help", "children", allow_duplicate=True),
+    Output("ai-confirm", "display"),
+    Output("ai-meal", "display"),
+    Output("ai-total", "display"),
+    Input("log-mode", "value"),
+    prevent_initial_call=True,
+)
+
+# The lists are below the meal, so go back up to it for the amounts.
+clientside_callback(
+    """function (added) {
+        const panel = added && document.getElementById('mm-panel');
+        if (panel) { setTimeout(() => panel.scrollIntoView({behavior: 'smooth'}), 50); }
+        return window.dash_clientside.no_update;
+    }""",
+    Output("mm-js", "data"),
+    Input("mm-added", "data"),
+    prevent_initial_call=True,
+)
+
+
+@callback(
+    Output("open-meals", "children", allow_duplicate=True),
+    Output("open-meals", "display", allow_duplicate=True),
+    Input("log-mode", "value"),
+    prevent_initial_call=True,
+)
+def refresh_notice(mode):
+    """Back to amounts eaten: show the meal that was just started, or drop one just logged."""
+    if mode != LOG:
+        raise PreventUpdate
+    return show_open_meals(None)
 
 
 # --------------------------------------------------------------------------- the list
@@ -176,8 +223,12 @@ def _amount(kind: str, item_id: int, label: str, value: str, **props) -> dmc.Tex
     )
 
 
-def _unit(kind: str, item: OpenMealItem, food, value: str) -> dmc.Select:
-    options = unit_select_data(food)
+def _unit(kind: str, item: OpenMealItem, what: Ingredient, value: str) -> dmc.Select:
+    multiples = (foods.RECIPE_UNIT, open_meals.PORTION)
+    options = [
+        {"value": o.value, "label": f"× {o.label}" if o.value in multiples else o.label}
+        for o in what.units
+    ]
     return dmc.Select(
         id={"type": kind, "index": item.id},
         label="Unit",
@@ -189,38 +240,38 @@ def _unit(kind: str, item: OpenMealItem, food, value: str) -> dmc.Select:
     )
 
 
-def _line(item: OpenMealItem, food) -> str:
-    result = open_meals.eaten(item, food)
+def _line(item: OpenMealItem, what: Ingredient) -> str:
+    result = open_meals.eaten(item, what)
     if result.problem:
         return result.problem
     return f"Ate {log.unit_label(result.amount, result.unit.label)}: {preview_line(result.totals)}"
 
 
-def _item_card(item: OpenMealItem, food) -> dmc.Paper:
+def _item_card(item: OpenMealItem, what: Ingredient) -> dmc.Paper:
     if item.by_eaten:
         inputs = [
             _amount("mm-eaten", item.id, "Eaten", amount_text(item.eaten_amount)),
-            _unit("mm-eaten-unit", item, food, item.eaten_unit),
+            _unit("mm-eaten-unit", item, what, item.eaten_unit),
         ]
     else:
         # Weights, so phones show the number pad.
         inputs = [
             _amount("mm-start", item.id, "Start", _weight(item.start_amount), inputMode="decimal"),
             _amount("mm-left", item.id, "Left", _weight(item.left_amount), inputMode="decimal"),
-            _unit("mm-weighed-unit", item, food, item.weighed_unit),
+            _unit("mm-weighed-unit", item, what, item.weighed_unit),
         ]
     return dmc.Paper(
         dmc.Stack(
             [
                 dmc.Group(
                     [
-                        dmc.Text(food.name, size="sm", fw=500, flex=1, miw=0, lineClamp=2),
+                        dmc.Text(what.name, size="sm", fw=500, flex=1, miw=0, lineClamp=2),
                         dmc.ActionIcon(
                             icon("tabler:x", 16),
                             id={"type": "mm-remove", "index": item.id},
                             variant="subtle",
                             color="gray",
-                            **{"aria-label": f"Remove {food.name}"},
+                            **{"aria-label": f"Remove {what.name}"},
                         ),
                     ],
                     wrap="nowrap",
@@ -235,11 +286,11 @@ def _item_card(item: OpenMealItem, food) -> dmc.Paper:
                     value=BY_EATEN if item.by_eaten else WEIGHED,
                     size="xs",
                     fullWidth=True,
-                    **{"aria-label": f"How to enter {food.name}"},
+                    **{"aria-label": f"How to enter {what.name}"},
                 ),
                 dmc.Group(inputs, wrap="nowrap", gap="xs", align="flex-end"),
                 dmc.Text(
-                    _line(item, food),
+                    _line(item, what),
                     id={"type": "mm-line", "index": item.id},
                     size="xs",
                     c="dimmed",
@@ -283,7 +334,6 @@ def _others(meals: list[OpenMeal], shown: OpenMeal | None) -> list:
     Output("mm-id", "data"),
     Output("mm-items", "children"),
     Output("mm-others", "children"),
-    Output("mm-food", "data"),
     Output("mm-date", "value"),
     Output("mm-clock", "value"),
     Output("mm-actions", "display"),
@@ -297,18 +347,17 @@ def render_meal(want, _rev):
         shown = None
         if want != NEW and meals:
             shown = next((m for m in meals if m.id == want), meals[0])
-        options = [
-            {"value": str(f.id), "label": f.name + (f" ({f.brand})" if f.brand else "")}
-            for f in foods.search_foods(s, "", limit=1000)
-        ]
         others = _others(meals, shown)
         if shown is None:
-            hint = "Add what you're about to eat, starting with the first ingredient."
+            hint = (
+                "Add what you're about to eat from the lists below, enter what each weighs, then "
+                "come back for what's left."
+            )
             empty = [dmc.Text(hint, size="sm", c="dimmed")]
-            return None, empty, others, options, no_update, no_update, "none", ""
-        cards = [_item_card(i, foods.load_food(s, i.food_id)) for i in shown.items]
+            return None, empty, others, no_update, no_update, "none", ""
+        cards = [_item_card(i, open_meals.ingredient(s, i)) for i in shown.items]
         when = to_picker(shown.eaten_at)
-        return shown.id, cards, others, options, *when, "flex", ""
+        return shown.id, cards, others, *when, "flex", ""
 
 
 @callback(
@@ -324,33 +373,155 @@ def show_meal(_clicks):
     return clicked["index"], "none"
 
 
+def _eaten_at(day: str | None):
+    return default_eaten_at(date.fromisoformat(day) if day else None, tz(), now())
+
+
 @callback(
     Output("mm-want", "data", allow_duplicate=True),
     Output("mm-rev", "data", allow_duplicate=True),
-    Output("mm-food", "value"),
+    Output("mm-added", "data"),
     Output("mm-result", "display", allow_duplicate=True),
-    Input("mm-food", "value"),
+    Input({"type": "my-food", "index": ALL}, "n_clicks"),
+    State("log-mode", "value"),
     State("mm-id", "data"),
     State("mm-day", "data"),
     State("mm-rev", "data"),
     prevent_initial_call=True,
 )
-def add_food(food_id, meal_id, day, rev):
-    if not food_id:
+def add_library_food(_clicks, mode, meal_id, day, rev):
+    """A food tapped in the library list (outside this mode, pages/log.py opens the dialog)."""
+    clicked = triggered_click()
+    if clicked is None or mode != MEASURE:
         raise PreventUpdate
     with session_scope() as s:
-        food = foods.load_food(s, int(food_id))
+        food = foods.load_food(s, clicked["index"])
         if food is None:
             raise PreventUpdate
         item = open_meals.add_item(
             s,
             meal_id,
-            food.id,
-            eaten_at=default_eaten_at(date.fromisoformat(day) if day else None, tz(), now()),
+            food_id=food.id,
+            eaten_at=_eaten_at(day),
             weighed_unit=food_unit(),
             eaten_unit=prefill_amount(s, food)[0],
         )
-        return item.meal_id, (rev or 0) + 1, None, "none"
+        return item.meal_id, (rev or 0) + 1, item.id, "none"
+
+
+def _typed_amount(value) -> float | None:
+    """A starting amount from the review; None when it's blank or unreadable."""
+    try:
+        return log.parse_amount(str(value)) if value not in (None, "") else None
+    except ValueError:
+        return None
+
+
+def reviewed_items(data: dict | None, edits: dict[str, dict]) -> list[dict]:
+    """The included review rows as {"row", "start", "certainty", "save"}.
+
+    A row whose nutrients are typed in (an estimate, a label) describes one portion. Its
+    start is a weight when the portion's is known, else a number of portions.
+    """
+    out = []
+    for row in (data or {}).get("items") or []:
+        e = edits.get(str(row["key"]), {})
+        if not e.get("include") or row.get("error"):
+            continue
+        # "300 g oat milk" would be logged as "180 g 300 g oat milk".
+        name = LEADING_WEIGHT.sub("", row["name"]) or row["name"]
+        row = {**row, "name": name, "portion": None}
+        start = _typed_amount(e.get("grams"))
+        if row.get("editable"):
+            nuts = e.get("nuts") or {}
+            if nuts.get("kcal") is None:
+                continue
+            weight = row.get("grams") or None
+            if weight is None or not WEIGHT_TEXT.fullmatch(row["amount_label"]):
+                row["portion"] = {"label": row["amount_label"], "grams": weight}
+            per = weight or open_meals.NOMINAL_GRAMS
+            row["per100"] = {k: (nuts.get(k) or 0) * 100 / per for k in NUTRIENT_KEYS}
+            if weight is None:
+                start = _typed_amount(e.get("count"))
+        out.append(
+            {
+                "row": row,
+                "start": start,
+                "certainty": e.get("certainty") or row.get("certainty"),
+                "save": bool(e.get("save")),
+            }
+        )
+    return out
+
+
+@callback(
+    Output("mm-want", "data", allow_duplicate=True),
+    Output("mm-rev", "data", allow_duplicate=True),
+    Output("mm-added", "data", allow_duplicate=True),
+    Output("mm-result", "display", allow_duplicate=True),
+    Output("ai-items", "data", allow_duplicate=True),
+    Output("ai-edits", "data", allow_duplicate=True),
+    Output("ai-text", "value", allow_duplicate=True),
+    Output("ai-photo", "data", allow_duplicate=True),
+    Output("ai-error", "children", allow_duplicate=True),
+    Output("ai-done", "data", allow_duplicate=True),
+    Input("ai-meal", "n_clicks"),
+    *(State(i, p) for i, p in REVIEW_VALUES),
+    *(State(i, "id") for i, _ in REVIEW_VALUES),
+    State("ai-items", "data"),
+    State("ai-done", "data"),
+    State("mm-id", "data"),
+    State("mm-day", "data"),
+    State("mm-rev", "data"),
+    prevent_initial_call=True,
+)
+def add_reviewed(clicks, *args):
+    """Move the itemized or scanned items into the meal, with their starting amounts."""
+    if not clicks:
+        raise PreventUpdate
+    values, ids = list(args[:N_REVIEW]), list(args[N_REVIEW : 2 * N_REVIEW])
+    data, done, meal_id, day, rev = args[2 * N_REVIEW :]
+    items = reviewed_items(data, collect_edits(values, ids))
+    if not items:
+        note = dmc.Alert("Include at least one item first.", color="orange", variant="light")
+        return *[no_update] * 8, note, no_update
+    unit = food_unit()
+    eaten_at = first_eaten_at([i["row"] for i in items]) or _eaten_at(day)
+    try:
+        with session_scope() as s:
+            for i in items:
+                row, start = i["row"], i["start"]
+                food_id, eaten_unit = row.get("food_id"), unit
+                if i["save"] and not food_id:
+                    per = row.get("grams") or open_meals.NOMINAL_GRAMS
+                    whole = {**row, "grams": per, "totals": scale(row["per100"], per)}
+                    food_id = save_items(s, [whole])[row["key"]].id
+                counted = bool(row["portion"]) and not row["portion"]["grams"]
+                if counted and food_id:  # as a library food, its one serving is that portion
+                    weighed_unit = foods.default_unit(foods.load_food(s, food_id))[0]
+                elif counted:
+                    weighed_unit = open_meals.PORTION
+                else:
+                    weighed_unit = unit
+                    start = None if start is None else round(g_to(start, unit), 2)
+                item = open_meals.add_item(
+                    s,
+                    meal_id,
+                    food_id=food_id,
+                    row=row,
+                    eaten_at=eaten_at,
+                    weighed_unit=weighed_unit,
+                    eaten_unit=weighed_unit if counted else eaten_unit,
+                    start=start,
+                    eaten=start,
+                    certainty=certainty.clean(i["certainty"]),
+                )
+                meal_id = item.meal_id
+            added = item.id
+    except Exception as e:
+        note = dmc.Alert(f"Couldn't add these: {e}", color="red", variant="light")
+        return *[no_update] * 8, note, no_update
+    return meal_id, (rev or 0) + 1, added, "none", None, {}, "", None, None, (done or 0) + 1
 
 
 @callback(
@@ -439,9 +610,9 @@ def save_amounts(*args):
             if item is None:
                 lines.append("This was logged or removed elsewhere.")
                 continue
-            food = foods.load_food(s, item.food_id)
-            lines.append(unreadable.get(item.id) or _line(item, food))
-            result = open_meals.eaten(item, food)
+            what = open_meals.ingredient(s, item)
+            lines.append(unreadable.get(item.id) or _line(item, what))
+            result = open_meals.eaten(item, what)
             if result.problem:
                 waiting += 1
             else:
@@ -513,7 +684,7 @@ def finish(clicks, meal_id, day, clock, rev, *args):
             meal = s.get(OpenMeal, meal_id)
             if meal is not None and day and to_picker(meal.eaten_at) != (day[:10], clock):
                 meal.eaten_at = from_picker(day, clock)
-            entries = open_meals.finish(s, meal_id, tz=str(tz()))
+            entries = open_meals.finish(s, meal_id, tz=tz())
             what = ", ".join(f"{e.unit_label} {e.description}" for e in entries)
             kcal = sum(e.kcal for e in entries)
     except ValueError as e:
@@ -536,13 +707,3 @@ def discard(clicks, meal_id, rev):
     with session_scope() as s:
         open_meals.discard(s, meal_id)
     return None, (rev or 0) + 1
-
-
-dash.register_page(
-    __name__,
-    path=MEASURED,
-    name="Log before & after",
-    title="Log food · Weight Coach",
-    order=1,
-    layout=layout,
-)

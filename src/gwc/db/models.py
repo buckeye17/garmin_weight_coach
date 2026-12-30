@@ -360,19 +360,24 @@ class OpenMealItem(Base):
     """
 
     __tablename__ = "open_meal_item"
+    # Never reuse an id: a tab still showing a finished meal saves by item id.
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id: Mapped[int] = mapped_column(primary_key=True)
     meal_id: Mapped[int] = mapped_column(ForeignKey("open_meal.id", ondelete="CASCADE"), index=True)
-    food_id: Mapped[int] = mapped_column(ForeignKey("food.id", ondelete="CASCADE"))
+    food_id: Mapped[int | None] = mapped_column(ForeignKey("food.id", ondelete="CASCADE"))
+    # Without a library food: the review row it was described or scanned as.
+    row: Mapped[dict[str, Any] | None]
     by_eaten: Mapped[bool] = mapped_column(Boolean, default=False)
     start_amount: Mapped[float | None] = mapped_column(Float)
     left_amount: Mapped[float | None] = mapped_column(Float)
     weighed_unit: Mapped[str] = mapped_column(String(32))  # a `foods.unit_options` value
     eaten_amount: Mapped[float | None] = mapped_column(Float)
     eaten_unit: Mapped[str] = mapped_column(String(32))
+    certainty: Mapped[str | None] = mapped_column(String(16))
 
     meal: Mapped[OpenMeal] = relationship(back_populates="items")
-    food: Mapped[Food] = relationship()
+    food: Mapped[Food | None] = relationship()
 
 
 class FoodDayStatus(TimestampMixin, Base):

@@ -1,53 +1,17 @@
-"""Shared by the two ways of logging: the switch between them, and the unfinished-meal notice."""
+"""The notice about meals weighed before eating and not finished yet, on Today and Log."""
 
 import dash_mantine_components as dmc
-from dash import Input, Output, State, callback, dcc
-from dash.exceptions import PreventUpdate
+from dash import Input, Output, callback
 
 from gwc.db.models import OpenMeal
 from gwc.db.session import session_scope
-from gwc.nutrition.open_meals import open_meals
+from gwc.nutrition.open_meals import item_name, open_meals
 from gwc.web.components.common import fmt_clock, icon, now, tz
-
-EATEN = "/log"
-MEASURED = "/log/measured"
-
-
-def mode_switch(current: str, day: str | None = None) -> dmc.Box:
-    """Amount eaten (the usual Log page) or before & after; `day` is a past day being filled."""
-    query = f"?day={day}" if day else ""
-    return dmc.Box(
-        [
-            dmc.SegmentedControl(
-                id="log-mode",
-                data=[
-                    {"value": EATEN + query, "label": "Amount eaten"},
-                    {"value": MEASURED + query, "label": "Before & after"},
-                ],
-                value=current + query,
-                fullWidth=True,
-                **{"aria-label": "How to enter amounts"},
-            ),
-            dcc.Location(id="log-mode-nav", refresh="callback-nav"),
-        ]
-    )
-
-
-@callback(
-    Output("log-mode-nav", "href"),
-    Input("log-mode", "value"),
-    State("url", "pathname"),
-    prevent_initial_call=True,
-)
-def switch_mode(value, pathname):
-    if not value or value.partition("?")[0] == (pathname or "").rstrip("/"):
-        raise PreventUpdate
-    return value
 
 
 def meal_summary(meal: OpenMeal) -> str:
     """'Cheerios, Milk · 8:10 AM'."""
-    names = ", ".join(i.food.name for i in meal.items)
+    names = ", ".join(item_name(i) for i in meal.items)
     return f"{names} · {fmt_clock(meal.eaten_at, now().astimezone(tz()).date())}"
 
 
@@ -83,7 +47,7 @@ def _notice(meal: OpenMeal) -> dmc.Paper:
                 ),
                 dmc.Anchor(
                     dmc.Button("Finish", size="xs", variant="light"),
-                    href=f"{MEASURED}?meal={meal.id}",
+                    href=f"/log?meal={meal.id}",
                 ),
             ],
             wrap="nowrap",
